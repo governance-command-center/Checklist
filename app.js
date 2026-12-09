@@ -4163,13 +4163,21 @@ let _calSnap = new Map();
 let _calLoadOk = false;   // never save after a failed load (would overwrite with [])
 const _calSnapOf = list => new Map((list || []).filter(e => e && e.id).map(e => [e.id, JSON.stringify(e)]));
 
+function calendarQuotaMessage(error) {
+  return error?.code === 'resource-exhausted'
+    ? 'Firestore rejected the save because its quota was exceeded. Keep this form open and retry after quota is available.'
+    : null;
+}
+
 async function loadCalendarEntries() {
+  let loadError;
   try {
     const doc = await db.collection('settings').doc('calendar').get();
     calendarEntries = doc.exists ? (doc.data().entries || []) : [];
     calendarEntries.forEach((e, i) => { if (e && !e.id) e.id = `ce_legacy_${Date.now()}_${i}`; });
     _calLoadOk = true;
   } catch(e) {
+    loadError = e;
     console.error('Calendar load failed:', e);
     calendarEntries = [];
     _calLoadOk = false;
@@ -4178,6 +4186,7 @@ async function loadCalendarEntries() {
   // Repair any events still stored in the old 12-hour "hh:mm AM/PM" time
   // format (which made derived deadlines 4h off). Idempotent + best-effort.
   try { _migrateLegacyCalTimes(); } catch(_) {}
+  return loadError;
 }
 
 async function loadPersonalCalendarEntries(uid) {
@@ -4191,8 +4200,8 @@ async function saveCalendarEntries() {
   if (!_calLoadOk) {
     // The calendar failed to load, so our in-memory list is NOT the real data.
     // Saving it would overwrite every event with a near-empty list.
-    await loadCalendarEntries();
-    if (!_calLoadOk) throw new Error('Calendar could not be loaded; refusing to save over it. Refresh and try again.');
+    const error = await loadCalendarEntries();
+    if (!_calLoadOk) throw error;
     throw new Error('Calendar was reloaded from the server. Please redo your change.');
   }
   const ref = db.collection('settings').doc('calendar');
@@ -4215,6 +4224,7 @@ async function saveCalendarEntries() {
       tx.set(ref, { entries: merged });
     });
   } catch (error) {
+    if (calendarQuotaMessage(error)) throw error;
     // A failed acknowledgement can leave a committed write on the server.
     const snap = await ref.get({ source: 'server' }).catch(() => null);
     if (!snap?.exists) throw error;
@@ -5158,7 +5168,8 @@ async function saveCalSchedule() {
   } catch (e) {
     if (_calSnap === previousSnapshot) calendarEntries = previousEntries;
     console.error('Campaign schedule save could not be confirmed:', e);
-    showError(errEl, 'Could not confirm the save. Refresh the calendar and check your dates before saving again.');
+    showError(errEl, calendarQuotaMessage(e)
+      || 'Could not confirm the save. Refresh the calendar and check your dates before saving again.');
     return;
   } finally {
     saveButton.disabled = false;
@@ -5946,6 +5957,10 @@ async function saveCalEntry() {
     updatedAt: new Date().toISOString(),
   };
 
+  const previousEntries = calendarEntries.slice();
+  const previousPersonalEntries = personalCalendarEntries.slice();
+  const previousSnapshot = _calSnap;
+  let saved = false;
   try {
     if (personalMode) {
       if (calEditingEntry && calEditingEntry.isPersonal) {
@@ -5955,6 +5970,7 @@ async function saveCalEntry() {
         personalCalendarEntries.push({ id: `pce_${Date.now()}`, ...entryData });
       }
       await savePersonalCalendarEntries();
+      saved = true;
     } else {
       const editingExisting = calEditingEntry && !calEditingEntry.isPersonal;
       const parent = editingExisting ? calEditingEntry.entry : null;
@@ -6025,13 +6041,23 @@ async function saveCalEntry() {
       }
 
       await saveCalendarEntries();
+      saved = true;
       if (currentUser?.role === 'team_lead' && assignedUids.length > 0) {
         await notifyCalEntryAlignment(entryData, assignedUids);
       }
     }
     document.getElementById('cal-entry-overlay').style.display = 'none';
     renderCalendarView(getCalTarget());
-  } catch(e) { showError(errEl, 'Failed to save. Try again.'); console.error(e); }
+  } catch(e) {
+    if (!saved) {
+      if (personalMode) personalCalendarEntries = previousPersonalEntries;
+      else if (_calSnap === previousSnapshot) calendarEntries = previousEntries;
+    }
+    showError(errEl, saved
+      ? 'Calendar event saved, but a follow-up step failed. Refresh to see the saved event.'
+      : calendarQuotaMessage(e) || 'Failed to save. Try again.');
+    console.error(e);
+  }
 }
 
 // Ask whether a recurring-event change applies to just the clicked date or the
