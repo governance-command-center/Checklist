@@ -3590,8 +3590,9 @@ function checklistV2Enabled(campId, source) {
 
 async function loadChecklistV2(uid, campaignId) {
   const ref = checklistV2CampaignRef(uid, campaignId);
-  const [meta, items] = await Promise.all([ref.get(), ref.collection('items').get()]);
+  const meta = await ref.get();
   if (!meta.exists) return null;
+  const items = await ref.collection('items').get();
   const data = { ...meta.data(), d1: {}, d5: {} };
   items.forEach(doc => {
     const row = doc.data();
@@ -3627,10 +3628,17 @@ async function loadChecklistCompatible(uid, campId, legacyData, source) {
 
 // Returns the same {uid:{campId:{entries,d1,d5}}} structure dashboards use.
 // Only requested V2 campaign/UID pairs are read, never all archived items.
-async function loadChecklistCompatibilityMap(campList, uidList) {
-  const legacySnap = await db.collection('checklists').get();
+async function loadChecklistCompatibilityMap(campList, uidList, { memberOnly = false } = {}) {
+  const legacyRef = db.collection('checklists');
   const map = {};
-  legacySnap.forEach(doc => { map[doc.id] = doc.data() || {}; });
+  if (memberOnly) {
+    const [uid] = uidList;
+    const doc = await legacyRef.doc(uid).get();
+    if (doc.exists) map[uid] = doc.data() || {};
+  } else {
+    const legacySnap = await legacyRef.get();
+    legacySnap.forEach(doc => { map[doc.id] = doc.data() || {}; });
+  }
   const allowed = uidList ? new Set(uidList) : null;
   const jobs = [];
   const campById = Object.fromEntries((campList || []).map(c => [c.id, c]));
@@ -7014,10 +7022,11 @@ async function renderUserDashboard() {
   breakdownEl.innerHTML = '';
 
   try {
-    // Fetch all checklists so we can compute team-wide stats
-    const dashboardCampaigns = isTl ? Object.values(tlCampaigns || {}) : Object.values(campaigns);
     const dashboardUids = isTl ? (currentUser.managedUids || []) : [currentUser.uid];
-    const allChecklists = await loadChecklistCompatibilityMap(dashboardCampaigns, dashboardUids);
+    const visibleUids = new Set(dashboardUids);
+    const dashboardCampaigns = Object.values(isTl ? (tlCampaigns || {}) : campaigns)
+      .filter(camp => (camp.assignedUids || []).some(uid => visibleUids.has(uid)));
+    const allChecklists = await loadChecklistCompatibilityMap(dashboardCampaigns, dashboardUids, { memberOnly: !isTl });
 
     // Only include campaigns this user can see
     // Team leads use tlCampaigns (scoped to their team); members use global campaigns
@@ -7043,11 +7052,19 @@ async function renderUserDashboard() {
     let dashTaskChecks = [];
     try {
       const tcSnap = await db.collection('taskChecks').get();
-      dashTaskChecks = await Promise.all(tcSnap.docs.map(async d => {
-        const respSnap = await db.collection('taskCheckResponses').doc(d.id).collection('responses').get();
+      const visibleCampaignIds = new Set(dashboardCampaigns.map(camp => camp.id));
+      const visibleChecks = tcSnap.docs.filter(doc => visibleCampaignIds.has(doc.data().campaignId));
+      dashTaskChecks = await Promise.all(visibleChecks.map(async doc => {
+        const ref = db.collection('taskCheckResponses').doc(doc.id).collection('responses');
         const responses = {};
-        respSnap.forEach(r => { responses[r.id] = r.data(); });
-        return { id: d.id, ...d.data(), responses };
+        if (isTl) {
+          const snap = await ref.get();
+          snap.forEach(response => { responses[response.id] = response.data(); });
+        } else {
+          const response = await ref.doc(currentUser.uid).get();
+          if (response.exists) responses[currentUser.uid] = response.data();
+        }
+        return { id: doc.id, ...doc.data(), responses };
       }));
     } catch(e) { /* non-blocking */ }
 
@@ -9133,8 +9150,6 @@ async function renderReportTab() {
   const filterCamp = filterSel ? filterSel.value : '';
 
   try {
-    const allChecklists = await loadChecklistCompatibilityMap(Object.values(campaigns), Object.keys(members));
-
     const campList = filterCamp
       ? [campaigns[filterCamp]].filter(Boolean)
       : Object.values(campaigns);
@@ -9144,6 +9159,7 @@ async function renderReportTab() {
       return;
     }
 
+    const allChecklists = await loadChecklistCompatibilityMap(campList, Object.keys(members));
     window._reportData = { campList, allChecklists };
 
     // Campaigns can use a non-default checklist template — resolve each
