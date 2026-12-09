@@ -2606,20 +2606,29 @@ async function finalizeCampaignArchive(camp, summary) {
         return false;
       }
     }
-    finalCampaign = await db.runTransaction(async tx => {
-      const snap = await tx.get(ref);
-      if (!snap.exists) throw new Error('The campaign no longer exists.');
-      const current = snap.data();
-      if (current.finalCompliance) return { ...current, id: camp.id };
-      if (JSON.stringify(current.assignedUids || []) !== JSON.stringify(camp.assignedUids || [])
-        || current.checklistTemplateId !== camp.checklistTemplateId) {
-        throw new Error('Campaign assignments or template changed. Reopen the preview.');
-      }
-      const update = { archived: true, archivedAt: current.archivedAt || new Date().toISOString(),
-        finalCompliance: summary, archiveCleanupPending: true };
-      tx.update(ref, update);
-      return { ...current, ...update, id: camp.id };
-    });
+    try {
+      finalCampaign = await db.runTransaction(async tx => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) throw new Error('The campaign no longer exists.');
+        const current = snap.data();
+        if (current.finalCompliance) return { ...current, id: camp.id };
+        if (JSON.stringify(current.assignedUids || []) !== JSON.stringify(camp.assignedUids || [])
+          || current.checklistTemplateId !== camp.checklistTemplateId) {
+          throw new Error('Campaign assignments or template changed. Reopen the preview.');
+        }
+        const update = { archived: true, archivedAt: current.archivedAt || new Date().toISOString(),
+          finalCompliance: summary, archiveCleanupPending: true };
+        tx.update(ref, update);
+        return { ...current, ...update, id: camp.id };
+      });
+    } catch (error) {
+      // Only a server-confirmed final report permits cleanup after a rejected acknowledgement.
+      if (error.code === 'resource-exhausted') throw error;
+      const snap = await ref.get({ source: 'server' }).catch(() => null);
+      const saved = snap?.exists ? snap.data() : null;
+      if (saved?.archived !== true || !Array.isArray(saved.finalCompliance?.rows)) throw error;
+      finalCampaign = { ...saved, id: camp.id };
+    }
     delete campaigns[camp.id];
     archivedCampaigns[camp.id] = finalCampaign;
     _dashCache.checklists = null;
@@ -2633,8 +2642,12 @@ async function finalizeCampaignArchive(camp, summary) {
     return true;
   } catch (error) {
     console.error('Final archive failed:', error);
-    showToast(finalCampaign ? 'Summary saved. Open it from Archived Campaigns to retry cleanup.'
-      : 'Final archive could not be confirmed. Reload the campaign list before trying again.', 'warn');
+    const message = finalCampaign
+      ? 'Summary saved. Open it from Archived Campaigns to retry cleanup.'
+      : calendarQuotaMessage(error) || (error.code
+        ? `Firestore could not confirm the archive (${error.code}). Check Archived Campaigns before retrying.`
+        : error.message || 'The final archive could not be confirmed.');
+    showToast(message, 'warn');
     if (finalCampaign) renderDataTab();
     return !!finalCampaign;
   } finally {
@@ -2656,47 +2669,42 @@ async function permanentlyDeleteArchivedCampaign(campId, campName) {
   }
 }
 
-let _archivedCampaignsVisible = false;
-function toggleArchivedCampaignsView() {
-  _archivedCampaignsVisible = !_archivedCampaignsVisible;
-  const list = document.getElementById('data-archived-campaigns-list');
-  const btn  = document.getElementById('data-archived-toggle-btn');
-  if (list) list.style.display = _archivedCampaignsVisible ? 'block' : 'none';
-  if (btn)  btn.textContent = _archivedCampaignsVisible ? 'Hide' : 'View';
-  if (_archivedCampaignsVisible) renderArchivedCampaignsList();
-}
-
 function renderArchivedCampaignsList() {
-  const countEl = document.getElementById('data-archived-count');
-  const count = Object.keys(archivedCampaigns).length;
-  if (countEl) countEl.textContent = count;
-
   const list = document.getElementById('data-archived-campaigns-list');
   if (!list) return;
-  const campList = Object.values(archivedCampaigns);
-  if (campList.length === 0) {
+  const campaignsByDate = Object.values(archivedCampaigns).sort((left, right) =>
+    String(right.archivedAt || '').localeCompare(String(left.archivedAt || '')));
+  const count = document.getElementById('data-archived-count');
+  if (count) count.textContent = campaignsByDate.length;
+
+  if (!campaignsByDate.length) {
     list.innerHTML = '<div class="data-empty">No archived campaigns.</div>';
     return;
   }
-  list.innerHTML = campList.map(c => {
-    const assignedNames = (c.assignedUids || []).map(uid => {
-      const m = members[uid];
-      return m ? (m.name || m.username) : uid;
-    }).join(', ') || '—';
-    const archivedDt = c.archivedAt ? new Date(c.archivedAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: '2-digit' }) : '—';
-    return `
-      <div class="data-list-row">
-        <div>
-          <div class="data-row-title">${escHtml(c.name)}</div>
-          <div class="data-row-sub">Archived ${archivedDt} · Members: ${escHtml(assignedNames)}</div>
-        </div>
-        <button class="btn-ghost-light btn-sm" onclick="archiveCampaign('${c.id}')">${c.finalCompliance ? (c.archiveCleanupPending ? 'View summary · Cleanup pending' : 'View compliance') : 'Archive as Final'}</button>
-        <button class="btn-ghost-light btn-sm" style="color:#DC2626;border-color:#FCA5A5;" onclick="permanentlyDeleteArchivedCampaign('${c.id}','${escHtml(c.name).replace(/'/g,"\\'")}')" title="Permanently delete">🗑 Delete</button>
-      </div>`;
-  }).join('');
+  list.innerHTML = `<table class="data-cl-table">
+    <thead><tr><th>Campaign</th><th>Archived on</th><th>Members</th><th>D-Day complete</th><th>Compliance</th><th>Actions</th></tr></thead>
+    <tbody>${campaignsByDate.map(camp => {
+      const rows = camp.finalCompliance?.rows;
+      const totals = rows ? finalComplianceTotals(rows.flatMap(row => row.stores)) : null;
+      const date = camp.archivedAt ? new Date(camp.archivedAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
+      const id = escHtml(camp.id);
+      return `<tr>
+        <td>${escHtml(camp.name)}</td><td>${date}</td>
+        <td>${rows?.length ?? new Set(camp.assignedUids || []).size}</td>
+        <td>${totals ? `${totals.complete} / ${totals.required}` : '—'}</td><td>${totals?.rate ?? '—'}</td>
+        <td><button class="btn-ghost-light btn-sm" data-archive-view="${id}">${rows ? 'View compliance' : 'Finalize summary'}</button>
+        ${camp.archiveCleanupPending ? '<small>Cleanup pending</small>' : ''}
+        <button class="btn-ghost-light btn-sm" style="color:#DC2626" data-archive-delete="${id}">Delete</button></td>
+      </tr>`;
+    }).join('')}</tbody></table>`;
+  list.onclick = event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    if (button.dataset.archiveView) archiveCampaign(button.dataset.archiveView);
+    const camp = archivedCampaigns[button.dataset.archiveDelete];
+    if (camp) permanentlyDeleteArchivedCampaign(camp.id, camp.name);
+  };
 }
-
-
 
 // ─────────────────────────────────────────────────────────────
 //  USER TABS  (calendar vs checklist)
