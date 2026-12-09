@@ -79,6 +79,9 @@ async function handleLogin() {
 }
 
 function handleLogout() {
+  _dashCache = null;
+  _dashLoad = null;
+  _dashboardChecklistSummaries.clear();
   currentUser = null;
   sessionStorage.removeItem('mcSession');
   showScreen('login-screen');
@@ -369,44 +372,70 @@ function populateAdminCampaignFilter() {
   }
 }
 
-// ── Admin dashboard data cache ────────────────────────────────
-// renderAdminView() used to re-fetch the ENTIRE checklists + taskChecks
-// (+ each taskCheck's responses, one network round-trip at a time) every
-// single time an admin clicked a campaign filter — that sequential refetch
-// was the actual cause of the "delay before accurate details show up" bug.
-// Now this data is fetched once into a shared cache; selecting a campaign
-// just re-filters/re-aggregates the cache in memory (effectively instant).
-// Pass force=true to actually refetch (used after sending/deleting a check,
-// editing checklists, or clicking the explicit "Refresh" button).
-let _dashCache = { checklists: null, taskChecks: null, taskCheckResponses: null };
+// Dashboard responses are loaded on demand for the visible campaign.
+let _dashCache = null;
+let _dashLoad = null;
+const _dashboardChecklistSummaries = new Map();
 
 async function loadAdminDashboardCache(force) {
-  if (!force && _dashCache.checklists && _dashCache.taskChecks && _dashCache.taskCheckResponses) return;
+  const owner = currentUser;
+  const campaignMap = campaigns;
+  const memberMap = members;
+  if (!force && _dashCache?.owner === owner && _dashCache.campaignMap === campaignMap
+    && _dashCache.memberMap === memberMap && _dashCache.checklists) return _dashCache;
+  if (!force && _dashLoad?.owner === owner && _dashLoad.campaignMap === campaignMap
+    && _dashLoad.memberMap === memberMap) return _dashLoad.promise;
 
-  const [allChecklists, tcSnap] = await Promise.all([
-    loadChecklistCompatibilityMap(Object.values(campaigns), Object.keys(members)),
+  const active = Object.values(campaignMap);
+  const load = { owner, campaignMap, memberMap };
+  load.promise = Promise.all([
+    loadChecklistCompatibilityMap(active, Object.keys(memberMap), { dashboardSummary: true }),
     db.collection('taskChecks').get(),
-  ]);
+  ]).then(([checklists, snap]) => {
+    const taskChecks = [];
+    snap.forEach(doc => {
+      const check = { id: doc.id, ...doc.data() };
+      if (!check.campaignId || Object.hasOwn(campaignMap, check.campaignId)) taskChecks.push(check);
+    });
+    const cache = { owner, campaignMap, memberMap, checklists, taskChecks, responses: new Map() };
+    if (_dashLoad === load && currentUser === owner) _dashCache = cache;
+    return cache;
+  }).finally(() => {
+    if (_dashLoad === load) _dashLoad = null;
+  });
+  _dashLoad = load;
+  return load.promise;
+}
 
-  const taskChecks = [];
-  tcSnap.forEach(doc => taskChecks.push({ id: doc.id, ...doc.data() }));
-
-  // Fetch every taskCheck's responses IN PARALLEL (was a sequential
-  // for-loop before — the main culprit for the multi-second delay).
-  const respPairs = await Promise.all(taskChecks.map(async tc => {
-    const rs = await db.collection('taskCheckResponses').doc(tc.id).collection('responses').get();
-    const responses = {};
-    rs.forEach(d => { responses[d.id] = d.data(); });
-    return [tc.id, responses];
+async function loadDashboardTaskResponses(cache, campaignId) {
+  const checks = cache.taskChecks.filter(check => !campaignId || check.campaignId === campaignId);
+  const pairs = await Promise.all(checks.map(async check => {
+    if (!cache.responses.has(check.id)) {
+      const ref = db.collection('taskCheckResponses').doc(check.id).collection('responses');
+      const request = (async () => {
+        if (check.targetUid) {
+          if (!cache.memberMap[check.targetUid]) return {};
+          const response = await ref.doc(check.targetUid).get();
+          return response.exists ? { [check.targetUid]: response.data() } : {};
+        }
+        const snap = await ref.get();
+        const responses = {};
+        snap.forEach(doc => { responses[doc.id] = doc.data(); });
+        return responses;
+      })().catch(error => {
+        cache.responses.delete(check.id);
+        throw error;
+      });
+      cache.responses.set(check.id, request);
+    }
+    return [check.id, await cache.responses.get(check.id)];
   }));
-  const taskCheckResponses = {};
-  respPairs.forEach(([id, responses]) => { taskCheckResponses[id] = responses; });
-
-  _dashCache = { checklists: allChecklists, taskChecks, taskCheckResponses };
+  return { checks, responses: Object.fromEntries(pairs) };
 }
 
 async function renderAdminView(force) {
-  await loadAdminDashboardCache(force);
+  const cache = await loadAdminDashboardCache(force);
+  if (cache !== _dashCache) return;
   const filterCampaign = document.getElementById('admin-campaign-filter').value;
   const label = document.getElementById('dashboard-campaign-label');
   if (label) {
@@ -418,7 +447,7 @@ async function renderAdminView(force) {
     }
   }
 
-  const allChecklists = _dashCache.checklists;
+  const allChecklists = cache.checklists;
 
   let rows = [];
   let allRows = [];
@@ -538,9 +567,9 @@ async function renderAdminView(force) {
   // counted per member, since entries only exist within a campaign.
   let rspTotal = 0, rspComplete = 0;
   try {
-    for (const tc of _dashCache.taskChecks) {
-      if (filterCampaign && tc.campaignId !== filterCampaign) continue;
-      const responses = _dashCache.taskCheckResponses[tc.id] || {};
+    const taskData = await loadDashboardTaskResponses(cache, filterCampaign);
+    for (const tc of taskData.checks) {
+      const responses = taskData.responses[tc.id] || {};
 
       const targetMembers = tc.targetUid
         ? [members[tc.targetUid]].filter(Boolean)
@@ -564,6 +593,7 @@ async function renderAdminView(force) {
       });
     }
   } catch(e) { /* non-blocking */ }
+  if (cache !== _dashCache || filterCampaign !== document.getElementById('admin-campaign-filter').value) return;
   const rspRate = rspTotal > 0 ? Math.round((rspComplete / rspTotal) * 100) : null;
   const rspColor = rspRate === null ? 'var(--text-muted)' : rspRate === 100 ? '#059669' : rspRate >= 50 ? '#D97706' : '#2563EB';
   const rspDisplay = rspRate === null ? '—' : rspRate + '%';
@@ -2631,7 +2661,7 @@ async function finalizeCampaignArchive(camp, summary) {
     }
     delete campaigns[camp.id];
     archivedCampaigns[camp.id] = finalCampaign;
-    _dashCache.checklists = null;
+    _dashCache = null;
     if (finalCampaign.archiveCleanupPending) {
       await removeCampaignRecords(camp.id, { keepCampaign: true, assignedUids: finalCampaign.assignedUids });
       await ref.update({ archiveCleanupPending: false });
@@ -3654,16 +3684,31 @@ function checklistV2Enabled(campId, source) {
   return Number(camp?.storageVersion) === 2;
 }
 
-async function loadChecklistV2(uid, campaignId) {
+async function loadChecklistV2(uid, campaignId, dashboardSummary = false) {
+  const owner = currentUser;
   const ref = checklistV2CampaignRef(uid, campaignId);
   const meta = await ref.get();
-  if (!meta.exists) return null;
+  const key = checklistV2Key(uid, campaignId);
+  if (!meta.exists) {
+    if (dashboardSummary) _dashboardChecklistSummaries.delete(key);
+    return null;
+  }
+  const metadata = meta.data();
+  const revision = dashboardSummary && metadata.writeState === 'complete' && metadata.committedAt
+    ? JSON.stringify(metadata) : null;
+  const cached = dashboardSummary ? _dashboardChecklistSummaries.get(key) : null;
+  if (revision && cached?.owner === owner && cached.revision === revision) return cached.data;
+  if (dashboardSummary) _dashboardChecklistSummaries.delete(key);
   const items = await ref.collection('items').get();
-  const data = { ...meta.data(), d1: {}, d5: {} };
+  const data = { ...metadata, d1: {}, d5: {} };
   items.forEach(doc => {
     const row = doc.data();
-    if ((row.tab === 'd1' || row.tab === 'd5') && row.key && row.active !== false)
+    if ((row.tab !== 'd1' && row.tab !== 'd5') || !row.key || row.active === false) return;
+    if (!dashboardSummary) {
       data[row.tab][row.key] = row.value || {};
+    } else if (['done', 'na', 'yes', 'no'].includes(row.value?.status)) {
+      data[row.tab][row.key] = { status: row.value.status };
+    }
   });
   // A failed multi-batch save is NOT silently presented as fully saved.
   // Preserve all readable status documents and surface a recovery warning.
@@ -3678,14 +3723,21 @@ async function loadChecklistV2(uid, campaignId) {
   } else {
     _v2LoadWarnings.delete(checklistV2Key(uid, campaignId));
   }
+  if (revision && !meta.metadata?.fromCache && !items.metadata?.fromCache && currentUser === owner) {
+    // Cache only if the save version stayed stable while item reads were in flight.
+    const latest = await ref.get().catch(() => null);
+    if (latest?.exists && !latest.metadata?.fromCache && JSON.stringify(latest.data()) === revision && currentUser === owner) {
+      _dashboardChecklistSummaries.set(key, { owner, revision, data });
+    }
+  }
   return data;
 }
 
 // Read either format, without copying legacy data or altering existing docs.
-async function loadChecklistCompatible(uid, campId, legacyData, source) {
+async function loadChecklistCompatible(uid, campId, legacyData, source, dashboardSummary = false) {
   const legacy = (legacyData || {})[campId] || {};
   if (!checklistV2Enabled(campId, source)) return legacy;
-  const v2 = await loadChecklistV2(uid, campId);
+  const v2 = await loadChecklistV2(uid, campId, dashboardSummary);
   if (v2) return v2;
   // A brand-new V2 campaign can have no metadata yet; fall back to any
   // historical legacy data rather than treating a partial migration as empty.
@@ -3694,7 +3746,7 @@ async function loadChecklistCompatible(uid, campId, legacyData, source) {
 
 // Returns the same {uid:{campId:{entries,d1,d5}}} structure dashboards use.
 // Only requested V2 campaign/UID pairs are read, never all archived items.
-async function loadChecklistCompatibilityMap(campList, uidList, { memberOnly = false } = {}) {
+async function loadChecklistCompatibilityMap(campList, uidList, { memberOnly = false, dashboardSummary = false } = {}) {
   const legacyRef = db.collection('checklists');
   const map = {};
   if (memberOnly) {
@@ -3719,7 +3771,7 @@ async function loadChecklistCompatibilityMap(campList, uidList, { memberOnly = f
   for (let i = 0; i < jobs.length; i += 12) {
     await Promise.all(jobs.slice(i, i + 12).map(async ([uid, campId]) => {
       if (!map[uid]) map[uid] = {};
-      map[uid][campId] = await loadChecklistCompatible(uid, campId, map[uid], campById);
+      map[uid][campId] = await loadChecklistCompatible(uid, campId, map[uid], campById, dashboardSummary);
     }));
   }
   return map;
@@ -3819,7 +3871,7 @@ async function migrateChecklistCopyToV2(uid, campId, options = {}) {
 // after newer ones. Only write the selected campaign field, never a stale
 // copy of every campaign in the member document.
 async function _withFirestoreRetry(fn, attempts = 3) {
-  const transient = new Set(['unavailable', 'deadline-exceeded', 'aborted', 'internal', 'resource-exhausted']);
+  const transient = new Set(['unavailable', 'deadline-exceeded', 'aborted', 'internal']);
   for (let i = 0; ; i++) {
     try { return await fn(); }
     catch (e) {
@@ -6986,7 +7038,7 @@ async function deleteTaskCheckGroup(regKeyOrIds, titleIfRaw) {
     _rspKitCheckData = _rspKitCheckData.filter(tc => !groupIds.includes(tc.id));
     renderRspKitList(_rspKitActiveFilter, true);
     // Keep the admin dashboard "Kit & RSP Checking by Team Lead" panel in sync too
-    if (document.getElementById('dash-taskcheck-panel')) renderTaskChecksInDashboard();
+    if (document.getElementById('dash-taskcheck-panel')) renderTaskChecksInDashboard(true);
   } catch(e) {
     console.error(e);
     showToast('Failed to delete task check. Try again.', 'error');
@@ -11220,17 +11272,12 @@ async function renderTaskChecksInDashboard(force) {
   try {
     // Reuses the same shared cache renderAdminView() just loaded (no second
     // full refetch of taskChecks/checklists/responses on every click).
-    await loadAdminDashboardCache(force);
-    if (_dashCache.taskChecks.length === 0) { el.style.display = 'none'; return; }
-
-    let checks = _dashCache.taskChecks;
-    if (filterCampId) checks = checks.filter(tc => tc.campaignId === filterCampId);
+    const cache = await loadAdminDashboardCache(force);
+    const { checks, responses: respByCheck } = await loadDashboardTaskResponses(cache, filterCampId);
+    if (cache !== _dashCache || filterCampId !== (document.getElementById('admin-campaign-filter')?.value || '')) return;
     if (checks.length === 0) { el.style.display = 'none'; return; }
 
-    // Need each member's checklist entries to resolve entry-scoped checks
-    // (a check can target specific brand×platform×region entries only).
-    const allChecklists = _dashCache.checklists;
-    const respByCheck = _dashCache.taskCheckResponses;
+    const allChecklists = cache.checklists;
 
     const isKitItem = (item) => /kit/i.test(item.id) || /kit/i.test(item.label || '');
     const isRspItem = (item) => /rsp/i.test(item.id) || /rsp/i.test(item.label || '');
