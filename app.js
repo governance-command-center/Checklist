@@ -6192,7 +6192,7 @@ function switchAdminTab(tab) {
     renderReportTab();
   }
   if (tab === 'dashboard') {
-    renderAdminView(true);
+    renderAdminView();
   }
   if (tab === 'checklist') {
     renderChecklistTab();
