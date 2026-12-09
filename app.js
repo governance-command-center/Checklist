@@ -4203,16 +4203,33 @@ async function saveCalendarEntries() {
   _calSnap.forEach((_, id) => { if (!local.has(id)) deletes.push(id); });
 
   let merged;
-  await db.runTransaction(async tx => {
-    const snap = await tx.get(ref);
-    const remote = snap.exists ? (snap.data().entries || []) : [];
+  try {
+    await db.runTransaction(async tx => {
+      const snap = await tx.get(ref);
+      const remote = snap.exists ? (snap.data().entries || []) : [];
+      const byId = new Map(remote.filter(e => e && e.id).map(e => [e.id, e]));
+      const noId = remote.filter(e => e && !e.id);
+      deletes.forEach(id => byId.delete(id));
+      upserts.forEach(e => byId.set(e.id, e));
+      merged = [...byId.values(), ...noId];
+      tx.set(ref, { entries: merged });
+    });
+  } catch (error) {
+    // A failed acknowledgement can leave a committed write on the server.
+    const snap = await ref.get({ source: 'server' }).catch(() => null);
+    if (!snap?.exists) throw error;
+
+    const remote = snap.data().entries || [];
     const byId = new Map(remote.filter(e => e && e.id).map(e => [e.id, e]));
-    const noId = remote.filter(e => e && !e.id);
-    deletes.forEach(id => byId.delete(id));
-    upserts.forEach(e => byId.set(e.id, e));
-    merged = [...byId.values(), ...noId];
-    tx.set(ref, { entries: merged });
-  });
+    // Firestore may return object keys in a different order.
+    const serialize = entry => JSON.stringify(entry, (_, value) =>
+      value && Object.getPrototypeOf(value) === Object.prototype
+        ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+        : value);
+    if (upserts.some(e => serialize(byId.get(e.id)) !== serialize(e))
+      || deletes.some(id => byId.has(id))) throw error;
+    merged = remote;
+  }
   // Adopt the merged result so we also see what other people changed.
   calendarEntries = merged;
   _calSnap = _calSnapOf(calendarEntries);
@@ -5116,6 +5133,9 @@ function _calUpsertScheduleRows(rows, phase, year, month) {
 // fields the admin actually changed are written, so untouched legacy entries
 // (including date-only ones) are never rewritten. Blank fields never delete.
 async function saveCalSchedule() {
+  const overlay = document.getElementById('cal-sched-overlay');
+  const saveButton = overlay.querySelector('.modal-actions .btn-primary');
+  if (saveButton.disabled) return;
   const errEl = document.getElementById('cs-error');
   errEl.style.display = 'none';
   const { phase, year, month } = _csScope();
@@ -5128,11 +5148,24 @@ async function saveCalSchedule() {
     if (seen.has(k)) { showError(errEl, `${r.region} · ${_calPlatLabel(r.platform)} appears twice — keep one row per region and platform.`); return; }
     seen.add(k);
   }
-  const changed = _calUpsertScheduleRows(_csRows, phase, year, month);
-  if (!changed) { showError(errEl, 'No dates were changed.'); return; }
-  try { await saveCalendarEntries(); } catch (e) { console.error(e); showError(errEl, 'Failed to save. Try again.'); return; }
-  document.getElementById('cal-sched-overlay').style.display = 'none';
+  const previousEntries = calendarEntries.slice();
+  const previousSnapshot = _calSnap;
+  saveButton.disabled = true;
+  try {
+    const changed = _calUpsertScheduleRows(_csRows, phase, year, month);
+    if (!changed) { showError(errEl, 'No dates were changed.'); return; }
+    await saveCalendarEntries();
+  } catch (e) {
+    if (_calSnap === previousSnapshot) calendarEntries = previousEntries;
+    console.error('Campaign schedule save could not be confirmed:', e);
+    showError(errEl, 'Could not confirm the save. Refresh the calendar and check your dates before saving again.');
+    return;
+  } finally {
+    saveButton.disabled = false;
+  }
+  overlay.style.display = 'none';
   calCurrentYear = year; calCurrentMonth = month;
+  showToast('Campaign schedule saved.', 'success');
   renderCalendarView(getCalTarget());
   await _csSyncLinkedCampaigns(phase, year, month);
 }
