@@ -2450,10 +2450,12 @@ async function saveEditCampaign() {
 
 // ─── Admin: Delete single Campaign ───────────────────────────
 // V2 item subcollections do not cascade when their parent is deleted.
-async function removeCampaignRecords(campId) {
+async function removeCampaignRecords(campId, { keepCampaign = false, assignedUids = [] } = {}) {
   const members = await db.collection('checklists').get();
-  for (const member of members.docs) {
-    const ref = member.ref.collection('campaigns').doc(campId);
+  const byUid = new Map(members.docs.map(member => [member.id, member]));
+  for (const uid of new Set([...byUid.keys(), ...assignedUids])) {
+    const member = byUid.get(uid);
+    const ref = checklistV2CampaignRef(uid, campId);
     while (true) {
       const page = await ref.collection('items').limit(400).get();
       if (page.empty) break;
@@ -2462,11 +2464,11 @@ async function removeCampaignRecords(campId) {
       await batch.commit();
     }
     await ref.delete();
-    if (member.data()[campId] !== undefined) {
+    if (member?.data()[campId] !== undefined) {
       await member.ref.update({ [campId]: firebase.firestore.FieldValue.delete() });
     }
   }
-  await db.collection('campaigns').doc(campId).delete();
+  if (!keepCampaign) await db.collection('campaigns').doc(campId).delete();
 }
 
 async function deleteCampaign(campId, campName) {
@@ -2495,91 +2497,147 @@ async function deleteCampaign(campId, campName) {
 // Builds and downloads a one-campaign CSV summary (same columns as the
 // full Reports export, scoped to a single campaign). Returns true on
 // success so callers can decide whether to proceed with archiving.
-async function exportCampaignSummaryCSV(camp) {
+const finalArchiveBusy = new Set();
+
+async function archiveCampaign(campId) {
+  const camp = campaigns[campId] || archivedCampaigns[campId];
+  if (!camp || finalArchiveBusy.has(campId)) return;
+  if (camp.finalCompliance) { showFinalCompliance(camp, camp.finalCompliance); return; }
+  finalArchiveBusy.add(campId);
   try {
-    const allChecklists = await loadChecklistCompatibilityMap([camp], camp.assignedUids || []);
-    const totalItemsMap = await resolveCampaignTotalItems([camp]);
-    const campInfo       = totalItemsMap[camp.id] || { total: TOTAL_ITEMS, validIds: null, hasD5: true };
-    const hasD5           = campInfo.hasD5 !== false;
+    showFinalCompliance(camp, await buildFinalCompliance(camp));
+  } catch (error) {
+    console.error('Final archive preview failed:', error);
+    showToast(error.message || 'Could not load final compliance.', 'warn');
+  } finally {
+    finalArchiveBusy.delete(campId);
+  }
+}
 
-    const fmtDate = (iso) => iso ? new Date(iso).toLocaleDateString('en-GB') : '';
+async function buildFinalCompliance(camp) {
+  const checklists = await loadChecklistCompatibilityMap([camp], camp.assignedUids || []);
+  const info = (await resolveCampaignTotalItems([camp]))[campId];
+  const rows = [...new Set(camp.assignedUids || [])].map(uid => {
+    const cl = checklists[uid]?.[campId] || {};
+    if (cl.writeState === 'pending') throw new Error('A checklist save is incomplete. Resolve it before finalizing.');
+    const stores = getEntryBreakdown(cl, info.total, info.validIds, info.hasD5).map(row => ({
+      store: row.entry.brand || row.entry.label || 'General checklist',
+      region: row.region,
+      platform: row.platform,
+      lead: checklistLeadUids(uid, row.entry).map(id => teamLeadAccounts[id]?.name || members[id]?.name || id).join(', '),
+      required: row.totalItems,
+      complete: Math.min(row.totalItems, row.d1Done),
+    }));
+    return { member: members[uid]?.name || members[uid]?.username || uid, stores };
+  });
+  return { rows };
+}
 
-    const rows = [['Campaign', 'Member', 'Username',
-      'Teasing Done', 'Teasing Total', 'Teasing %',
-      'D-Day Done', 'D-Day Total', 'D-Day %',
-      'Overall %', 'Status', 'Last Active', 'Completed', 'Brand/Platform/Region']];
+function finalComplianceTotals(stores) {
+  const required = stores.reduce((sum, store) => sum + store.required, 0);
+  const complete = stores.reduce((sum, store) => sum + store.complete, 0);
+  return { required, complete, rate: required ? Math.round(100 * complete / required) + '%' : '—' };
+}
 
-    (camp.assignedUids || []).forEach(uid => {
-      const member = members[uid];
-      if (!member) return;
-      const cl         = (allChecklists[uid] || {})[camp.id] || {};
-      const d5Done     = hasD5 ? countDone(cl.d5 || {}, campInfo.validIds) : 0;
-      const d1Done     = countDone(cl.d1 || {}, campInfo.validIds);
-      const entryCount = (cl.entries || []).length || 1;
-      const ti         = campInfo.total * entryCount;
-      const overallPct = ti ? Math.round((d1Done / ti) * 100) : 0;
-      const d5Pct      = hasD5 && ti ? Math.round((d5Done / ti) * 100) : 0;
-      const d1Pct      = ti ? Math.round((d1Done / ti) * 100) : 0;
-      const status     = overallPct === 100 ? 'Complete' : overallPct > 0 ? 'In Progress' : 'Not Started';
-      const entries    = (cl.entries || []).map(e => e.label || [e.brand, e.platform, e.region].filter(Boolean).join(' · ')).filter(Boolean).join(' | ');
+function showFinalCompliance(camp, summary) {
+  const existing = document.getElementById('final-compliance-dialog');
+  if (existing) existing.close();
+  const dialog = document.createElement('dialog');
+  dialog.id = 'final-compliance-dialog';
+  dialog.style.cssText = 'width:min(1100px,95vw);max-height:85vh;padding:24px;border:1px solid #ddd;border-radius:12px;overflow:auto';
+  const totals = finalComplianceTotals(summary.rows.flatMap(row => row.stores));
+  const status = store => store.complete === store.required ? 'Complete' : store.complete ? 'Incomplete' : 'Not started';
+  dialog.innerHTML = `
+    <h2>${escHtml(camp.name)} · ${camp.finalCompliance ? 'Final compliance' : 'Archive preview'}</h2>
+    <p>${totals.rate} · ${totals.complete} of ${totals.required} D-Day checks complete</p>
+    <p><label><input type="checkbox" data-follow-up> Needs follow-up only</label></p>
+    <table class="data-cl-table"><thead><tr><th>Member</th><th>Required</th><th>Complete</th><th>Incomplete</th><th>Not started</th><th>Rate</th><th>Stores</th></tr></thead>
+    <tbody>${summary.rows.map(row => {
+      const total = finalComplianceTotals(row.stores);
+      const incomplete = row.stores.filter(store => status(store) === 'Incomplete').reduce((sum, store) => sum + store.required - store.complete, 0);
+      const notStarted = total.required - total.complete - incomplete;
+      return `<tr data-pending="${total.complete < total.required}"><td>${escHtml(row.member)}</td><td>${total.required}</td><td>${total.complete}</td><td>${incomplete}</td><td>${notStarted}</td><td>${total.rate}</td>
+        <td><details><summary>View stores</summary><ul>${row.stores.map(store => `<li>${escHtml([store.store, store.region, store.platform, store.lead].filter(Boolean).join(' · '))} · ${status(store)} (${store.complete}/${store.required})</li>`).join('')}</ul></details></td></tr>`;
+    }).join('')}</tbody></table>
+    ${camp.finalCompliance ? '' : '<p>Finalizing saves this report and permanently removes detailed checklist records.</p>'}
+    <div class="modal-actions">
+      <button class="btn-outline" data-close>Close</button>
+      <button class="btn-outline" data-export>Export Excel</button>
+      ${camp.finalCompliance && !camp.archiveCleanupPending ? '' : `<button class="btn-primary" data-finalize>${camp.finalCompliance ? 'Retry cleanup' : 'Archive as Final'}</button>`}
+    </div>`;
+  dialog.querySelector('[data-follow-up]').onchange = event => {
+    dialog.querySelectorAll('[data-pending="false"]').forEach(row => { row.hidden = event.target.checked; });
+  };
+  dialog.querySelector('[data-close]').onclick = () => dialog.close();
+  dialog.querySelector('[data-export]').onclick = () => {
+    const rows = summary.rows.flatMap(row => row.stores.map(store => ({
+      Member: row.member, Store: store.store, Region: store.region, Platform: store.platform,
+      'Team Lead at close': store.lead, Required: store.required, Complete: store.complete, Status: status(store),
+    })));
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(rows), 'Member Compliance');
+    XLSX.writeFile(workbook, camp.name.replace(/[^a-z0-9]+/gi, '_') + '_Final_Compliance.xlsx');
+  };
+  const finalize = dialog.querySelector('[data-finalize]');
+  if (finalize) finalize.onclick = async () => {
+    if (!confirm('Permanently remove detailed checklist records after saving the final compliance report?')) return;
+    finalize.disabled = true;
+    const closed = await finalizeCampaignArchive(camp, summary);
+    if (closed) dialog.close();
+    else finalize.disabled = false;
+  };
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  document.body.appendChild(dialog);
+  dialog.showModal();
+}
 
-      rows.push([
-        camp.name, member.name || member.username, member.username,
-        hasD5 ? d5Done : 'N/A', hasD5 ? ti : 'N/A', hasD5 ? d5Pct + '%' : 'N/A',
-        d1Done, ti, d1Pct + '%',
-        overallPct + '%', status, fmtDate(cl.lastActive), fmtDate(cl.completedAt), entries,
-      ]);
+async function finalizeCampaignArchive(camp, summary) {
+  if (finalArchiveBusy.has(camp.id)) return false;
+  finalArchiveBusy.add(camp.id);
+  const ref = db.collection('campaigns').doc(camp.id);
+  let finalCampaign;
+  try {
+    if (!camp.finalCompliance) {
+      const latest = await buildFinalCompliance(camp);
+      if (JSON.stringify(latest) !== JSON.stringify(summary)) {
+        showFinalCompliance(camp, latest);
+        showToast('Checklist totals changed. Review the updated preview before confirming.', 'warn');
+        return false;
+      }
+    }
+    finalCampaign = await db.runTransaction(async tx => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw new Error('The campaign no longer exists.');
+      const current = snap.data();
+      if (current.finalCompliance) return { ...current, id: camp.id };
+      if (JSON.stringify(current.assignedUids || []) !== JSON.stringify(camp.assignedUids || [])
+        || current.checklistTemplateId !== camp.checklistTemplateId) {
+        throw new Error('Campaign assignments or template changed. Reopen the preview.');
+      }
+      const update = { archived: true, archivedAt: current.archivedAt || new Date().toISOString(),
+        finalCompliance: summary, archiveCleanupPending: true };
+      tx.update(ref, update);
+      return { ...current, ...update, id: camp.id };
     });
-
-    if (rows.length === 1) rows.push(['(no assigned members / no progress recorded)']);
-
-    const csv  = rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
-    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
-    const url  = URL.createObjectURL(blob);
-    const a    = document.createElement('a');
-    a.href = url;
-    a.download = `${camp.name.replace(/[^a-z0-9]+/gi, '_')}_Summary_${new Date().toISOString().slice(0, 10)}.csv`;
-    document.body.appendChild(a); a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    delete campaigns[camp.id];
+    archivedCampaigns[camp.id] = finalCampaign;
+    _dashCache.checklists = null;
+    if (finalCampaign.archiveCleanupPending) {
+      await removeCampaignRecords(camp.id, { keepCampaign: true, assignedUids: finalCampaign.assignedUids });
+      await ref.update({ archiveCleanupPending: false });
+      finalCampaign.archiveCleanupPending = false;
+    }
+    showToast('Final compliance archived.', 'success');
+    renderDataTab();
     return true;
-  } catch (e) {
-    console.error('exportCampaignSummaryCSV failed:', e);
-    showToast('Failed to generate the summary file.', 'warn');
-    return false;
-  }
-}
-
-async function archiveCampaign(campId, campName) {
-  const camp = campaigns[campId];
-  if (!camp) return;
-  if (!confirm(`Archive campaign "${campName}"?\n\nA completion summary (.csv) will download as a reference. The campaign will move to Archived Campaigns and stop appearing in the active dashboard, filters, and member/team-lead views. All data is kept — you can restore it anytime.`)) return;
-
-  const ok = await exportCampaignSummaryCSV(camp);
-  if (!ok && !confirm('The summary download failed. Archive the campaign anyway?')) return;
-
-  try {
-    await db.collection('campaigns').doc(campId).update({ archived: true, archivedAt: new Date().toISOString() });
-    delete campaigns[campId];
-    archivedCampaigns[campId] = { ...camp, archived: true, archivedAt: new Date().toISOString() };
-    await loadAdminData();
-    showToast(`📦 Campaign "${campName}" archived.`, 'success');
-  } catch (e) {
-    showToast('Failed to archive campaign. Try again.', 'warn');
-    console.error(e);
-  }
-}
-
-async function restoreCampaign(campId, campName) {
-  if (!confirm(`Restore campaign "${campName}" to active campaigns?`)) return;
-  try {
-    await db.collection('campaigns').doc(campId).update({ archived: false });
-    delete archivedCampaigns[campId];
-    await loadAdminData();
-    showToast(`✅ Campaign "${campName}" restored.`, 'success');
-  } catch (e) {
-    showToast('Failed to restore campaign. Try again.', 'warn');
-    console.error(e);
+  } catch (error) {
+    console.error('Final archive failed:', error);
+    showToast(finalCampaign ? 'Summary saved. Open it from Archived Campaigns to retry cleanup.'
+      : 'Final archive could not be confirmed. Reload the campaign list before trying again.', 'warn');
+    if (finalCampaign) renderDataTab();
+    return !!finalCampaign;
+  } finally {
+    finalArchiveBusy.delete(camp.id);
   }
 }
 
@@ -2631,8 +2689,7 @@ function renderArchivedCampaignsList() {
           <div class="data-row-title">${escHtml(c.name)}</div>
           <div class="data-row-sub">Archived ${archivedDt} · Members: ${escHtml(assignedNames)}</div>
         </div>
-        <button class="btn-ghost-light btn-sm" onclick="exportCampaignSummaryCSV(archivedCampaigns['${c.id}'])" title="Download summary again">⬇ Summary</button>
-        <button class="btn-ghost-light btn-sm" style="color:#059669;border-color:#bbf7d0;" onclick="restoreCampaign('${c.id}','${escHtml(c.name).replace(/'/g,"\\'")}')" title="Restore to active">↩ Restore</button>
+        <button class="btn-ghost-light btn-sm" onclick="archiveCampaign('${c.id}')">${c.finalCompliance ? (c.archiveCleanupPending ? 'View summary · Cleanup pending' : 'View compliance') : 'Archive as Final'}</button>
         <button class="btn-ghost-light btn-sm" style="color:#DC2626;border-color:#FCA5A5;" onclick="permanentlyDeleteArchivedCampaign('${c.id}','${escHtml(c.name).replace(/'/g,"\\'")}')" title="Permanently delete">🗑 Delete</button>
       </div>`;
   }).join('');
@@ -6427,7 +6484,7 @@ async function renderDataTab() {
           </div>
           <button class="btn-ghost-light btn-sm" onclick="openEditCampaignModal('${c.id}')" title="Edit campaign">✏️ Edit</button>
           <button class="btn-ghost-light btn-sm" onclick="duplicateCampaign('${c.id}')" title="Duplicate campaign">⧉ Clone</button>
-          <button class="btn-ghost-light btn-sm" style="color:#D97706;border-color:#fde68a;" onclick="archiveCampaign('${c.id}','${escHtml(c.name).replace(/'/g,"\\'")}')" title="Archive campaign (downloads a summary first)">📦 Archive</button>
+          <button class="btn-ghost-light btn-sm" style="color:#D97706;border-color:#fde68a;" onclick="archiveCampaign('${c.id}','${escHtml(c.name).replace(/'/g,"\\'")}')" title="Preview final compliance">📦 Archive as Final</button>
           <button class="btn-ghost-light btn-sm" style="color:#DC2626;border-color:#FCA5A5;" onclick="deleteCampaign('${c.id}','${escHtml(c.name).replace(/'/g,"\\'")}')" title="Delete campaign">🗑 Delete</button>
         </div>`;
     }).join('');
