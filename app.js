@@ -2515,6 +2515,7 @@ async function archiveCampaign(campId) {
 }
 
 async function buildFinalCompliance(camp) {
+  const campId = camp.id;
   const checklists = await loadChecklistCompatibilityMap([camp], camp.assignedUids || []);
   const info = (await resolveCampaignTotalItems([camp]))[campId];
   const rows = [...new Set(camp.assignedUids || [])].map(uid => {
