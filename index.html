@@ -284,17 +284,15 @@
             <div id="data-campaigns-list" class="data-inner-list"></div>
           </div>
 
-          <!-- Archived Campaigns — hidden behind a toggle so it stays out of the way -->
-          <div class="data-card">
+          <div class="data-card data-card-full">
             <div class="data-card-header">
               <span class="data-card-icon">📦</span>
               <div>
                 <div class="data-card-title">Archived Campaigns</div>
                 <div class="data-card-sub"><span id="data-archived-count">0</span> archived</div>
               </div>
-              <button class="btn-ghost-light btn-sm" id="data-archived-toggle-btn" style="width:auto;font-size:12px;padding:6px 14px;" onclick="toggleArchivedCampaignsView()">View</button>
             </div>
-            <div id="data-archived-campaigns-list" class="data-inner-list" style="display:none;"></div>
+            <div id="data-archived-campaigns-list" class="data-inner-list" style="overflow-x:auto;"></div>
           </div>
 
           <div class="data-card data-card-full">
@@ -1707,7 +1705,7 @@
   <script src="firebase-config.js"></script>
   <script src="checklist-data.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-  <script src="app.js?v=20261209-final-compliance-preview"></script>
+  <script src="app.js?v=20261209-archive-history"></script>
   <script src="allocation.js?v=20261124-store-lead-save"></script>
 </body>
 </html>
