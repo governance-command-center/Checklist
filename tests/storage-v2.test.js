@@ -72,7 +72,7 @@ function fixture() {
   vm.runInContext(appJs, context, { filename: 'app.js' });
   const api = vm.runInContext('({saveChecklistV2, loadChecklistV2, loadChecklistCompatible, ' +
     'loadChecklistCompatibilityMap, loadAdminDashboardCache, getEntryBreakdown, ' +
-    'migrateChecklistCopyToV2})', context);
+    'migrateChecklistCopyToV2, updateDashboardChecklist})', context);
   return {
     documents, state, api, clone, context,
     setContext(camps, memberMap) {
@@ -151,6 +151,105 @@ test('admin cache reads both formats and computes 100% progress after refresh', 
   const progress = f.api.getEntryBreakdown(dashboard.checklists.uid.newCamp,
     825, new Set(Array.from({ length: 825 }, (_, i) => 'item' + i)), false);
   assert.equal(progress[0].overallPct, 100);
+});
+
+test('review updates a stale dashboard using only the reviewed checklist', async () => {
+  const f = fixture();
+  const camp = { id: 'mega', storageVersion: 2, assignedUids: ['uid', 'other'] };
+  f.setContext({ mega: camp }, { uid: { uid: 'uid' }, other: { uid: 'other' } });
+  const initial = { entries: [{ brand: 'Example' }], d1: {}, d5: {} };
+  await f.api.saveChecklistV2('uid', camp.id, initial);
+  await f.api.saveChecklistV2('other', camp.id, initial);
+  const dashboard = await f.api.loadAdminDashboardCache(true);
+  const otherChecklist = dashboard.checklists.other.mega;
+
+  const updated = { ...initial, d1: { item0: { status: 'done' }, item1: { status: 'na' } } };
+  await f.api.saveChecklistV2('uid', camp.id, updated, initial);
+  const progress = checklist => f.api.getEntryBreakdown(checklist, 2, new Set(['item0', 'item1']), false)[0].d1Pct;
+  assert.equal(progress(dashboard.checklists.uid.mega), 0);
+
+  const review = await f.api.loadChecklistV2('uid', camp.id);
+  const writesBeforeReviewSync = f.state.writes;
+  assert.equal(f.api.updateDashboardChecklist(dashboard, 'uid', camp.id, review), true);
+  assert.equal(progress(dashboard.checklists.uid.mega), 100);
+  assert.equal(dashboard.checklists.other.mega, otherChecklist);
+  assert.equal(f.state.writes, writesBeforeReviewSync);
+
+  await f.api.loadAdminDashboardCache(true);
+  assert.equal(f.api.updateDashboardChecklist(dashboard, 'uid', camp.id, initial), false);
+});
+
+test('review reconciles partially completed RSP and Kit progress by store in both storage formats', async () => {
+  const rspIds = ['rspListing', 'rspPrice', 'rspSku', 'rspDiscrepancy'];
+  const kitIds = ['kitSystem', 'kitPlatform', 'kitSku', 'kitQuantity', 'kitMissing'];
+  const validIds = new Set([...rspIds, ...kitIds]);
+
+  for (const storageVersion of [1, 2]) {
+    const f = fixture();
+    const uid = 'lead';
+    const campId = 'rsp-kit';
+    const camp = { id: campId, storageVersion, assignedUids: [uid] };
+    const campaignMap = { [campId]: camp };
+    f.setContext(campaignMap, { [uid]: { uid, role: 'team_lead' } });
+    const initial = {
+      entries: [
+        { brand: 'Philosophy', region: 'TH', platform: 'Lazada' },
+        { brand: 'Marc Jacobs', region: 'SG', platform: 'Lazada' }
+      ],
+      d1: {}, d5: {}
+    };
+    const updated = {
+      ...initial,
+      d1: Object.fromEntries(rspIds.map(id => [id + '_e1', { status: 'done' }]))
+    };
+    const save = async (checklist, previous) => {
+      if (storageVersion === 2) await f.api.saveChecklistV2(uid, campId, checklist, previous);
+      else f.documents.set('checklists/' + uid, { [campId]: checklist });
+    };
+    await save(initial);
+    const dashboard = await f.api.loadAdminDashboardCache(true);
+    await save(updated, initial);
+    const progress = () => f.api.getEntryBreakdown(
+      dashboard.checklists[uid][campId], validIds.size, validIds, false
+    );
+    assert.equal(progress()[1].d1Done, 0);
+
+    const review = await f.api.loadChecklistCompatible(
+      uid, campId, f.documents.get('checklists/' + uid), campaignMap
+    );
+    assert.equal(f.api.updateDashboardChecklist(dashboard, uid, campId, review), true);
+    const [otherStore, marcJacobs] = progress();
+    assert.equal(otherStore.d1Done, 0);
+    assert.equal(marcJacobs.d1Done, 4);
+    assert.equal(marcJacobs.totalItems, 9);
+    assert.equal(marcJacobs.d1Pct, 44);
+    assert.equal(marcJacobs.hasD5, false);
+  }
+});
+
+test('Active Checklists uses the same D-Day item progress as the dashboard tile', () => {
+  const { context } = fixture();
+  const panel = { innerHTML: '' };
+  context.document.getElementById = id => ({
+    'dash-deadlines-list': panel,
+    'admin-campaign-filter': { value: 'rsp-kit' }
+  })[id] || null;
+  const rate = vm.runInContext(`
+    const campaign = { id: 'rsp-kit', name: 'RSP and Kit' };
+    window._allAdminRows = [
+      ...Array(97).fill(9), ...Array(9).fill(4), ...Array(12).fill(0)
+    ].map(d1Done => ({
+      camp: campaign, d1Done, totalItems: 9,
+      overallDone: checklistProgressPercent(d1Done, 9)
+    }));
+    renderActiveCampaignsPanel();
+    dashboardDdayCompletion(window._allAdminRows);
+  `, context);
+
+  assert.equal(rate, 85);
+  assert.match(panel.innerHTML, /class="ac-group-rate"[^>]*>85%/);
+  assert.match(panel.innerHTML, /class="ac-camp-rate"[^>]*>85%/);
+  assert.match(panel.innerHTML, /✓ 97/);
 });
 
 test('copy-only migration verifies status data, refuses repeat migration, preserves legacy', async () => {

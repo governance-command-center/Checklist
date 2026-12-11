@@ -381,10 +381,10 @@ async function loadAdminDashboardCache(force) {
   const owner = currentUser;
   const campaignMap = campaigns;
   const memberMap = members;
-  if (!force && _dashCache?.owner === owner && _dashCache.campaignMap === campaignMap
-    && _dashCache.memberMap === memberMap && _dashCache.checklists) return _dashCache;
   if (!force && _dashLoad?.owner === owner && _dashLoad.campaignMap === campaignMap
     && _dashLoad.memberMap === memberMap) return _dashLoad.promise;
+  if (!force && _dashCache?.owner === owner && _dashCache.campaignMap === campaignMap
+    && _dashCache.memberMap === memberMap && _dashCache.checklists) return _dashCache;
 
   const active = Object.values(campaignMap);
   const load = { owner, campaignMap, memberMap };
@@ -607,7 +607,7 @@ async function renderAdminView(force) {
       <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${inProgPct}%;background:#D97706;"></div></div></div>
     <div class="stat-card"><div class="label">Not Started</div><div class="value red">${notStarted}</div>
       <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${notStartPct}%;background:#DC2626;"></div></div></div>
-    <div class="stat-card"><div class="label">Completion Rate</div><div class="value" style="color:${overallCompletionRate===100?'#059669':overallCompletionRate>=50?'#D97706':'#2563EB'}">${overallCompletionRate}%</div>
+    <div class="stat-card"><div class="label">D-Day Progress</div><div class="value" style="color:${overallCompletionRate===100?'#059669':overallCompletionRate>=50?'#D97706':'#2563EB'}">${overallCompletionRate}%</div>
       <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${overallCompletionRate}%;background:${overallCompletionRate===100?'#059669':overallCompletionRate>=50?'#D97706':'#2563EB'};"></div></div></div>
     <div class="stat-card"><div class="label">📦 RSP &amp; Kit Rate</div><div class="value" style="color:${rspColor}">${rspDisplay}</div>
       <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${rspRate||0}%;background:${rspColor};"></div></div></div>
@@ -652,7 +652,7 @@ async function renderAdminView(force) {
       }</td>
       <td style="font-size:12px;color:var(--text-muted)">${lastStr}</td>
       <td style="white-space:nowrap;">
-        <button class="btn-link" onclick="openReviewModal('${r.member.uid}','${r.camp.id}')">Review</button>
+        <button class="btn-link" onclick="openReviewModal('${r.member.uid}','${r.camp.id}',true)">Review</button>
         <button class="btn-link" style="color:#DC2626;margin-left:10px;" onclick="openDeleteClModal('${r.member.uid}','${r.camp.id}','${(r.member.name||r.member.username).replace(/'/g,"\\'")}')">Delete</button>
       </td>
     </tr>`;
@@ -968,8 +968,9 @@ function renderActiveCampaignsPanel() {
       deadline: r.camp.deadline || null,
       campaignType: r.camp.campaignType || null,
       region: r.camp.region || null,
-      total: 0, complete: 0, inProgress: 0, notStarted: 0,
+      total: 0, complete: 0, inProgress: 0, notStarted: 0, rows: [],
     };
+    campMap[id].rows.push(r);
     campMap[id].total++;
     if (r.overallDone === 100)      campMap[id].complete++;
     else if (r.overallDone > 0)     campMap[id].inProgress++;
@@ -1041,7 +1042,7 @@ function renderActiveCampaignsPanel() {
     // The group's own urgency is its most urgent unfinished region.
     g.urgency = g.camps.length ? _urgency(g.camps[0]) : Number.MAX_SAFE_INTEGER;
     // Rollup is complete only when the LAST region finishes.
-    g.rate     = g.total > 0 ? Math.round((g.complete / g.total) * 100) : 0;
+    g.rate     = dashboardDdayCompletion(g.camps.flatMap(c => c.rows));
     g.allDone  = g.total > 0 && g.complete === g.total;
     // The campaign's overall D-Day window: earliest start → last to finish.
     const ddays = g.camps.map(c => c.dday).filter(Boolean).map(d => new Date(d)).filter(d => !isNaN(d));
@@ -1096,7 +1097,7 @@ function renderActiveCampaignsPanel() {
 
     const childRows = g.camps.map(c => {
       const state = _dueState(c);
-      const rate  = c.total > 0 ? Math.round((c.complete / c.total) * 100) : 0;
+      const rate  = dashboardDdayCompletion(c.rows);
       const rc    = rate === 100 ? '#059669' : rate >= 50 ? '#D97706' : '#2563EB';
       const isActive = c.id === activeCampId;
 
@@ -1117,7 +1118,7 @@ function renderActiveCampaignsPanel() {
       }
 
       return `<div class="ac-camp-row ac-camp-child ac-state-${state}${isActive ? ' ac-camp-row-active' : ''}"
-        onclick="selectDashboardCampaign('${c.id}')" title="Click to view this campaign only">
+        onclick="selectDashboardCampaign('${c.id}')" title="D-Day item progress. Click to view this campaign only">
         <div class="ac-camp-top">
           <div class="ac-camp-name">${escHtml(c.name)}${statePill}${isActive ? ' <span style="font-size:10px;color:#2563EB;font-weight:700;">● selected</span>' : ''}</div>
           <div class="ac-camp-rate" style="color:${rc};font-family:var(--mono);font-size:13px;font-weight:700;">${rate}%</div>
@@ -1475,7 +1476,15 @@ async function resolveCampaignSections(camp) {
 // ─────────────────────────────────────────────────────────────
 //  ADMIN REVIEW MODAL
 // ─────────────────────────────────────────────────────────────
-async function openReviewModal(uid, campId) {
+function updateDashboardChecklist(cache, uid, campId, checklist) {
+  if (!cache || cache !== _dashCache || _dashLoad || cache.owner !== currentUser
+    || cache.campaignMap !== campaigns || cache.memberMap !== members) return false;
+  (cache.checklists[uid] ??= {})[campId] = checklist;
+  return true;
+}
+
+async function openReviewModal(uid, campId, fromDashboard = false) {
+  const dashboardCache = fromDashboard ? _dashCache : null;
   _reviewUid   = uid;
   _reviewCampId = campId;
   const member = members[uid];
@@ -1494,6 +1503,10 @@ async function openReviewModal(uid, campId) {
 
   const checkSnap = await db.collection('checklists').doc(uid).get();
   const cl = await loadChecklistCompatible(uid, campId, checkSnap.exists ? checkSnap.data() : {}, { [campId]: camp });
+  if (_reviewUid === uid && _reviewCampId === campId
+    && updateDashboardChecklist(dashboardCache, uid, campId, cl)) {
+    renderAdminView().catch(error => console.error('Dashboard progress refresh failed', error));
+  }
   const d5Data = cl.d5 || {};
   const d1Data = cl.d1 || {};
   const entryRows = checklistEntries(cl).map((entry, index) => ({ entry, index }))
@@ -6310,7 +6323,7 @@ function switchAdminTab(tab) {
     renderReportTab();
   }
   if (tab === 'dashboard') {
-    renderAdminView();
+    renderAdminView(true);
   }
   if (tab === 'checklist') {
     renderChecklistTab();
