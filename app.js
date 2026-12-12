@@ -6349,7 +6349,7 @@ async function renderMembersTab() {
     // Fetch checklist data for TL compliance dashboard
     let allChecklists = {};
     try {
-      allChecklists = await loadChecklistCompatibilityMap(Object.values(campaigns), Object.keys(members));
+      allChecklists = await loadChecklistCompatibilityMap(Object.values(campaigns), Object.keys(members), { dashboardSummary: true });
     } catch(e) {}
 
     // Campaigns can use a non-default checklist template — resolve each
@@ -6571,7 +6571,7 @@ async function renderDataTab() {
   // ── Checklists list ──
   const clEl = document.getElementById('data-checklists-list');
   try {
-    const allChecklists = await loadChecklistCompatibilityMap(Object.values(campaigns), Object.keys(members));
+    const allChecklists = await loadChecklistCompatibilityMap(Object.values(campaigns), Object.keys(members), { dashboardSummary: true });
 
     // Campaigns can use a non-default checklist template — resolve each
     // campaign's real total item count (see resolveCampaignTotalItems).
@@ -7157,7 +7157,7 @@ async function renderUserDashboard() {
     const visibleUids = new Set(dashboardUids);
     const dashboardCampaigns = Object.values(isTl ? (tlCampaigns || {}) : campaigns)
       .filter(camp => (camp.assignedUids || []).some(uid => visibleUids.has(uid)));
-    const allChecklists = await loadChecklistCompatibilityMap(dashboardCampaigns, dashboardUids, { memberOnly: !isTl });
+    const allChecklists = await loadChecklistCompatibilityMap(dashboardCampaigns, dashboardUids, { memberOnly: !isTl, dashboardSummary: true });
 
     // Only include campaigns this user can see
     // Team leads use tlCampaigns (scoped to their team); members use global campaigns
