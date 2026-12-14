@@ -2627,7 +2627,8 @@ function showFinalCompliance(camp, summary) {
         <td><details><summary>View stores</summary><ul>${row.stores.map(store => `<li>${escHtml([store.store, store.region, store.platform, store.lead].filter(Boolean).join(' · '))} · ${status(store)} (${store.complete}/${store.required})</li>`).join('')}</ul></details></td></tr>`;
     }).join('')}</tbody></table>
     ${!camp.finalCompliance ? '<p>Archiving saves this report and removes the campaign from active views. Detailed records can be cleaned up separately.</p>' :
-      camp.archiveCleanupPending ? '<p>Cleanup pending. Each batch removes up to 200 checklist items. You can close this report and resume later.</p>' : ''}
+      camp.archiveCleanupPending ? '<p>Cleanup pending. Each batch removes up to 200 checklist items. You can close this report and resume later.</p>' :
+      camp.archiveCleanupPending === false ? '<p>Detailed checklist cleanup is complete.</p>' : '<p>No cleanup status was recorded for this archive.</p>'}
     <div class="modal-actions">
       <button class="btn-outline" data-close>Close</button>
       <button class="btn-outline" data-export>Export Excel</button>
@@ -2740,7 +2741,12 @@ async function cleanArchivedChecklistBatch(campId) {
     if (!current?.archived || !Array.isArray(current.finalCompliance?.rows)) {
       throw new Error('Save the final compliance report before cleaning up detailed records.');
     }
-    if (!current.archiveCleanupPending) return { ...current, id: campId };
+    if (!current.archiveCleanupPending) {
+      const updated = { ...current, id: campId };
+      archivedCampaigns[campId] = updated;
+      renderArchivedCampaignsList();
+      return updated;
+    }
 
     const saved = current.archiveCleanupProgress;
     const uids = saved?.uids || [...new Set([
@@ -2847,13 +2853,29 @@ function renderArchivedCampaignsList() {
         <td>${rows?.length ?? new Set(camp.assignedUids || []).size}</td>
         <td>${totals ? `${totals.complete} / ${totals.required}` : '—'}</td><td>${totals?.rate ?? '—'}</td>
         <td><button class="btn-ghost-light btn-sm" data-archive-view="${id}">${rows ? 'View compliance' : 'Finalize summary'}</button>
-        ${camp.archiveCleanupPending ? '<small>Cleanup pending</small>' : ''}
+        ${rows && camp.archiveCleanupPending
+          ? `<button class="btn-ghost-light btn-sm" data-archive-cleanup="${id}">Clean up next batch</button>`
+          : rows && camp.archiveCleanupPending === false ? '<small>Cleanup complete</small>' : ''}
         <button class="btn-ghost-light btn-sm" style="color:#DC2626" data-archive-delete="${id}">Delete</button></td>
       </tr>`;
     }).join('')}</tbody></table>`;
-  list.onclick = event => {
+  list.onclick = async event => {
     const button = event.target.closest('button');
     if (!button) return;
+    if (button.dataset.archiveCleanup) {
+      if (!confirm('Permanently delete the next batch of detailed checklist records? The final report will remain available.')) return;
+      button.disabled = true;
+      button.textContent = 'Cleaning up…';
+      try {
+        await cleanArchivedChecklistBatch(button.dataset.archiveCleanup);
+      } finally {
+        if (button.isConnected) {
+          button.disabled = false;
+          button.textContent = 'Clean up next batch';
+        }
+      }
+      return;
+    }
     if (button.dataset.archiveView) archiveCampaign(button.dataset.archiveView);
     const camp = archivedCampaigns[button.dataset.archiveDelete];
     if (camp) permanentlyDeleteArchivedCampaign(camp.id, camp.name);
