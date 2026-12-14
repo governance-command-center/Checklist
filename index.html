@@ -121,7 +121,7 @@
         <div class="page-header">
           <div>
             <h1 class="page-title">Dashboard</h1>
-            <p class="page-sub" id="dashboard-campaign-label">All campaigns</p><button class="btn-outline" id="repair-stores">Preview missing brands</button><div id="repair-preview" style="white-space:pre-line;max-height:300px;overflow:auto;font-size:12px;line-height:1.6"></div>
+            <p class="page-sub" id="dashboard-campaign-label">All campaigns</p><button class="btn-outline" id="repair-stores">Check missing brands</button><div id="repair-preview" style="white-space:pre-line;max-height:300px;overflow:auto;font-size:12px;line-height:1.6"></div>
           </div>
           <div class="page-header-actions">
             <button class="btn-outline-dark" onclick="renderAdminView(true)">
@@ -1677,7 +1677,7 @@
   <script src="firebase-config.js"></script>
   <script src="checklist-data.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-  <script src="app.js?v=20261214-dashboard-campaign-scope"></script>
+  <script src="app.js?v=20261214-atomic-assignments"></script>
   <script src="allocation.js?v=20261124-store-lead-save"></script>
 <script>
 // Repair empty V2 assignments using the selected campaign's calendar scope.
@@ -1709,7 +1709,7 @@ button.onclick=async()=>{
  if(!id||Number(c?.storageVersion)!==2)throw Error('Select one V2 campaign first.');
  await _allocReload();
  let keys=Object.keys(c.platformMilestones||{});
- if(c.name==='D12 Post-Campaign Checklist 2026'){
+ if(norm(c.name)==='d12 post-campaign checklist 2026'){
  await loadCalendarEntries();
  keys=Object.keys(buildPlatformMilestoneMap({year:2026,month:11,campaignType:'double_digit'}));
  if(keys.length!==10)throw Error('Review December Double Digit calendar before applying.');
