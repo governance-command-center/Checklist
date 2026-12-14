@@ -94,11 +94,6 @@
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><path d="M16 3L4 8v4l12 5V3z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M4 10h-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
           <span class="nav-label">Broadcast</span>
         </button>
-        <button class="nav-item" id="navbtn-messages" onclick="openBroadcastFeed()" title="Messages" style="position:relative;">
-          <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><path d="M16 3L4 8v4l12 5V3z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M4 10h-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-          <span class="nav-label">Messages</span>
-          <span class="nav-badge" id="admin-broadcast-badge" style="display:none;"></span>
-        </button>
         <button class="nav-item admin-only" id="navbtn-checklist" onclick="switchAdminTab('checklist')" title="Checklist Templates">
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><path d="M4 5h12M4 9h8M4 13h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M15 12l2 2-3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span class="nav-label">Checklist</span>
@@ -444,10 +439,8 @@
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><path d="M7 10l2 2 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><rect x="2" y="2" width="16" height="16" rx="2" stroke="currentColor" stroke-width="1.5"/></svg>
           <span class="nav-label">To Do List</span>
         </button>
-        <button class="nav-item" id="user-navbtn-broadcasts" onclick="openBroadcastFeed()" title="Messages" style="position:relative;">
-          <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><path d="M16 3L4 8v4l12 5V3z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M4 10h-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-          <span class="nav-label">Messages</span>
-          <span class="nav-badge" id="user-broadcast-badge" style="display:none;"></span>
+        <button class="nav-item" id="user-reg-poll-btn" onclick="openUserRegModal()" title="Campaign registration" style="display:none;">
+          <span class="nav-label">Register for campaign</span>
         </button>
       </nav>
 
@@ -1025,7 +1018,7 @@
         <button class="btn-ghost-light" onclick="closeRegPollModal()">✕</button>
       </div>
       <p style="font-size:13px;color:var(--text-muted);margin-bottom:16px;line-height:1.6;">
-        A "Register Now" broadcast will be sent to all members. They can register their brand, platform, and region — or opt to skip.
+        Members with a pending poll can use Register for campaign to register their brand, platform, and region or opt to skip.
       </p>
       <div class="field">
         <label>Campaign / Poll Name</label>
@@ -1380,10 +1373,8 @@
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><rect x="2" y="3" width="16" height="14" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M2 8h16M2 12.5h16M7.5 8v9" stroke="currentColor" stroke-width="1.5"/></svg>
           <span class="nav-label">Allocation</span>
         </button>
-        <button class="nav-item" id="tl-navbtn-broadcasts" onclick="openBroadcastFeed()" title="Messages" style="position:relative;">
-          <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><path d="M16 3L4 8v4l12 5V3z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M4 10h-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-          <span class="nav-label">Messages</span>
-          <span class="nav-badge" id="tl-broadcast-badge" style="display:none;"></span>
+        <button class="nav-item" id="tl-reg-poll-btn" onclick="openUserRegModal()" title="Campaign registration" style="display:none;">
+          <span class="nav-label">Register for campaign</span>
         </button>
       </nav>
 
@@ -1709,7 +1700,7 @@
   <script src="firebase-config.js"></script>
   <script src="checklist-data.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-  <script src="app.js?v=20261214-archive-cleanup-action"></script>
+  <script src="app.js?v=20261214-remove-messages-tab"></script>
   <script src="allocation.js?v=20261124-store-lead-save"></script>
 </body>
 </html>

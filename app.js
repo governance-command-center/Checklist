@@ -138,7 +138,6 @@ async function loadAdminData() {
   await loadChecklistOverrides();
   await loadCalendarEntries();
   await loadMasterlist();
-  await checkBroadcastBadge();
   // Refresh data tab if it's currently showing
   const dataTab = document.getElementById('admin-tab-data');
   if (dataTab && dataTab.style.display !== 'none') renderDataTab();
@@ -262,7 +261,6 @@ async function loadManagerData() {
   await loadChecklistOverrides();
   await loadCalendarEntries();
   await loadMasterlist();
-  await checkBroadcastBadge();
   const dataTab = document.getElementById('admin-tab-data');
   if (dataTab && dataTab.style.display !== 'none') renderDataTab();
   const regTab = document.getElementById('admin-tab-registration');
@@ -345,7 +343,6 @@ async function loadMemberData(uid) {
   await loadChecklistOverrides();
   await loadCalendarEntries();
   await loadPersonalCalendarEntries(uid);
-  await checkBroadcastBadge();
   await checkForPendingPoll();
 
   // Show team dashboard as the main view for members
@@ -8133,7 +8130,6 @@ async function loadBroadcastFeed() {
     }
     // Recompute from actual server state rather than assuming all writes
     // above succeeded, so already-read messages never linger in the count.
-    await checkBroadcastBadge();
   } catch(e) { list.innerHTML = '<div style="padding:1rem;color:var(--danger);">Failed to load broadcasts.</div>'; }
 }
 
@@ -8163,38 +8159,6 @@ async function closeBroadcastFeedAndOpenPoll(pollId) {
   } catch(e) {
     console.error('closeBroadcastFeedAndOpenPoll:', e);
     showToast('Could not load poll. Please try again.', 'error');
-  }
-}
-
-async function checkBroadcastBadge() {
-  if (!currentUser) return;
-  try {
-    const snap = await db.collection('broadcasts').orderBy('sentAt', 'desc').limit(50).get();
-    let count = 0;
-    snap.forEach(doc => {
-      const b = doc.data();
-      if (b.targetUid && b.targetUid !== currentUser.uid) return;
-      if (!b.readBy?.includes(currentUser.uid)) count++;
-    });
-    updateBroadcastBadge(count);
-  } catch(e) {}
-}
-
-function updateBroadcastBadge(count) {
-  const badge = document.getElementById('user-broadcast-badge');
-  if (badge) {
-    if (count > 0) { badge.textContent = count; badge.style.display = 'block'; }
-    else { badge.style.display = 'none'; }
-  }
-  const tlBadge = document.getElementById('tl-broadcast-badge');
-  if (tlBadge) {
-    if (count > 0) { tlBadge.textContent = count; tlBadge.style.display = 'block'; }
-    else { tlBadge.style.display = 'none'; }
-  }
-  const adminBadge = document.getElementById('admin-broadcast-badge');
-  if (adminBadge) {
-    if (count > 0) { adminBadge.textContent = count; adminBadge.style.display = 'block'; }
-    else { adminBadge.style.display = 'none'; }
   }
 }
 
@@ -9286,8 +9250,6 @@ async function checkForPendingPoll() {
     userPendingPollId = pollId;
     currentPollData   = openPoll;
 
-    // Mark broadcast as read + update badge
-    await checkBroadcastBadge();
 
     // Show the register button in header so the user can open it themselves.
     // The form should NOT pop up automatically on load — it only opens when
@@ -11643,7 +11605,6 @@ async function loadTeamLeadData() {
   // Load shared calendar, broadcast badge, and registration poll status
   await loadCalendarEntries();
   await loadPersonalCalendarEntries(currentUser.uid);
-  await checkBroadcastBadge();
   await checkForPendingPoll();
 
   showTlTab('dashboard');
