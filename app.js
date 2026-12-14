@@ -769,7 +769,6 @@ function renderDashboardWidgets(rows) {
   rows = rows || window._adminRows || [];
   renderCompletionChart(rows);
   renderDeadlinePanel();
-  renderAlertsBanner(rows);
   renderDdayBanner();
   renderCampaignAlertBanner();
   renderTaskChecksInDashboard();
@@ -1170,23 +1169,6 @@ function selectDashboardCampaign(campId) {
   renderAdminView();
 }
 
-function renderAlertsBanner(rows) {
-  // Keep alerts sidebar badge & nav button for extreme cases
-  const notStarted = rows.filter(r => r.overallDone === 0);
-  const alertsBtn  = document.getElementById('navbtn-alerts');
-  const alertsDiv  = document.getElementById('nav-alerts-divider');
-  const alertBadge = document.getElementById('nav-alert-badge');
-  if (notStarted.length === 0) {
-    if (alertsBtn)  alertsBtn.style.display  = 'none';
-    if (alertsDiv)  alertsDiv.style.display  = 'none';
-    return;
-  }
-  // Only show the alerts nav button if there are members not started
-  if (alertsBtn)  { alertsBtn.style.display  = 'flex'; }
-  if (alertsDiv)  { alertsDiv.style.display  = 'block'; }
-  if (alertBadge) { alertBadge.textContent = notStarted.length; alertBadge.style.display = 'inline-block'; }
-}
-
 // ── Status filter for dashboard team progress table ──────────
 let _currentStatusFilter = 'all';
 
@@ -1212,69 +1194,6 @@ function filterByStatus(btn, status) {
   });
 }
 
-async function quickNudge(memberName, uid) {
-  openBroadcastModal();
-  setTimeout(() => {
-    document.getElementById('broadcast-message').value = `\u23F0 Friendly reminder: please complete your checklist before D-Day!`;
-    if (uid) { const s = document.getElementById('broadcast-member-sel'); if (s) s.value = uid; }
-    const nudgeBtn = document.querySelector('.btn-broadcast-type[data-type="nudge"]');
-    if (nudgeBtn) selectBroadcastType(nudgeBtn);
-  }, 120);
-}
-
-async function renderAlertsTab() {
-  const el = document.getElementById('alerts-full-list');
-  if (!el) return;
-  const rows = window._adminRows || [];
-  const notStarted = rows.filter(r => r.overallDone === 0);
-  if (notStarted.length === 0) {
-    el.innerHTML = `<div style="text-align:center;padding:4rem 2rem;"><div style="font-size:40px;margin-bottom:12px;">\uD83C\uDF89</div><div style="font-size:16px;font-weight:600;color:var(--navy);margin-bottom:8px;">All caught up!</div><div style="font-size:14px;color:var(--text-muted);">Every member has started their checklist.</div></div>`;
-    return;
-  }
-
-  // Bulk nudge header
-  const uniqueUids = [...new Set(notStarted.map(r => r.member.uid))];
-  el.innerHTML = `
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:10px;">
-      <div style="font-size:13px;color:var(--text-muted);">${notStarted.length} assignment${notStarted.length !== 1 ? 's' : ''} not started · ${uniqueUids.length} member${uniqueUids.length !== 1 ? 's' : ''}</div>
-      <button class="btn-primary" style="width:auto;padding:8px 18px;background:#D97706;" onclick="bulkNudgeAll()">📣 Nudge All (${uniqueUids.length})</button>
-    </div>` +
-  notStarted.map(r => {
-    const lastStr = r.lastActive ? 'Last active: ' + new Date(r.lastActive).toLocaleDateString('en-GB',{day:'numeric',month:'short'}) : 'Never opened';
-    return `<div class="alerts-member-row">
-      <div class="alerts-member-info">
-        <div class="alerts-member-name">${escHtml(r.member.name || r.member.username)}</div>
-        <div class="alerts-member-sub">@${escHtml(r.member.username)} · ${escHtml(r.camp.name)}${r.entryLabel ? ' · ' + escHtml(r.entryLabel) : ''} · ${lastStr}</div>
-      </div>
-      <div class="alerts-member-actions">
-        <button class="btn-link" onclick="openReviewModal('${r.member.uid}','${r.camp.id}')">View checklist</button>
-        <button class="btn-ghost-light btn-sm" onclick="quickNudge('${escHtml(r.member.name||r.member.username).replace(/'/g,"\\'")}','${r.member.uid}')">\uD83D\uDCE3 Nudge</button>
-      </div>
-    </div>`;
-  }).join('');
-}
-
-async function bulkNudgeAll() {
-  const rows = window._adminRows || [];
-  const notStarted = rows.filter(r => r.overallDone === 0);
-  const uniqueUids = [...new Set(notStarted.map(r => r.member.uid))];
-  if (uniqueUids.length === 0) return;
-  if (!confirm(`Send a nudge broadcast to all ${uniqueUids.length} member(s) who haven't started?`)) return;
-  try {
-    await db.collection('broadcasts').add({
-      type:       'nudge',
-      message:    `⏰ Friendly reminder: please complete your checklist before D-Day!`,
-      targetUid:  null,
-      targetName: 'everyone (not started)',
-      campaignId: null,
-      campaignName: null,
-      sentAt:     new Date().toISOString(),
-      sentBy:     'Admin',
-      readBy:     [],
-    });
-    showToast(`📣 Nudge sent to ${uniqueUids.length} member(s)!`, 'success');
-  } catch(e) { showToast('Failed to send nudge.', 'warn'); console.error(e); }
-}
 function miniBar(pct) {
   const cls = pct === 100 ? '' : pct >= 50 ? ' warn' : ' danger';
   return `<div class="mini-bar"><div class="mini-track"><div class="mini-fill${cls}" style="width:${pct}%"></div></div><span class="mini-pct">${pct}%</span></div>`;
@@ -6451,10 +6370,10 @@ async function deleteCalEntry() {
 
 // Admin calendar view (inside admin screen)
 function switchAdminTab(tab) {
-  const managerRestricted = ['data', 'members', 'alerts', 'checklist'];
+  const managerRestricted = ['data', 'members', 'checklist'];
   if (currentUser?.role === 'manager' && managerRestricted.includes(tab)) tab = 'dashboard';
 
-  const tabs = ['dashboard', 'calendar', 'data', 'members', 'allocation', 'reports', 'alerts', 'checklist'];
+  const tabs = ['dashboard', 'calendar', 'data', 'members', 'allocation', 'reports', 'checklist'];
   tabs.forEach(t => {
     const el = document.getElementById('admin-tab-' + t);
     if (el) el.style.display = t === tab ? 'block' : 'none';
@@ -6484,9 +6403,6 @@ function switchAdminTab(tab) {
   }
   if (tab === 'allocation') {
     renderAllocationTab();
-  }
-  if (tab === 'alerts') {
-    renderAlertsTab();
   }
   if (tab === 'reports') {
     renderReportTab();
