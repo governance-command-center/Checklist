@@ -3697,6 +3697,15 @@ function checklistV2Enabled(campId, source) {
   return Number(camp?.storageVersion) === 2;
 }
 
+function checklistV2Progress(operations, committedAt) {
+  // Completed keys retain store indices and let readers apply the current template.
+  const progress = { committedAt, d1: [], d5: [] };
+  for (const { tab, key, value } of operations) {
+    if (['done', 'na', 'yes', 'no'].includes(value.status)) progress[tab].push(key);
+  }
+  return JSON.stringify(progress).length <= 16000 ? progress : null;
+}
+
 async function loadChecklistV2(uid, campaignId, dashboardSummary = false) {
   const owner = currentUser;
   const ref = checklistV2CampaignRef(uid, campaignId);
@@ -3707,13 +3716,23 @@ async function loadChecklistV2(uid, campaignId, dashboardSummary = false) {
     return null;
   }
   const metadata = meta.data();
+  const { progressSummary, ...checklistMetadata } = metadata;
+  if (dashboardSummary && metadata.writeState === 'complete' && metadata.committedAt
+      && progressSummary?.committedAt === metadata.committedAt
+      && Array.isArray(progressSummary.d1) && Array.isArray(progressSummary.d5)) {
+    return {
+      ...checklistMetadata,
+      d1: Object.fromEntries(progressSummary.d1.map(key => [key, { status: 'done' }])),
+      d5: Object.fromEntries(progressSummary.d5.map(key => [key, { status: 'done' }])),
+    };
+  }
   const revision = dashboardSummary && metadata.writeState === 'complete' && metadata.committedAt
     ? JSON.stringify(metadata) : null;
   const cached = dashboardSummary ? _dashboardChecklistSummaries.get(key) : null;
   if (revision && cached?.owner === owner && cached.revision === revision) return cached.data;
   if (dashboardSummary) _dashboardChecklistSummaries.delete(key);
   const items = await ref.collection('items').get();
-  const data = { ...metadata, d1: {}, d5: {} };
+  const data = { ...checklistMetadata, d1: {}, d5: {} };
   items.forEach(doc => {
     const row = doc.data();
     if ((row.tab !== 'd1' && row.tab !== 'd5') || !row.key || row.active === false) return;
@@ -3819,13 +3838,34 @@ async function saveChecklistV2(uid, campaignId, campaignData, expectedPrevious =
     startedAt: next.startedAt || null, completedAt: next.completedAt || null,
     storageVersion: 2
   };
-  // Mark pending first. On refresh the view warns instead of falsely
-  // claiming a partly committed multi-batch write is complete.
-  await ref.set({ ...metadata, writeState: 'pending', pendingAt: stamp }, { merge: true });
   const operations = [
     ...changed.map(row => ({ ...row, active: true })),
     ...removed.map(row => ({ ...row, active: false }))
   ];
+  const key = checklistV2Key(uid, campaignId);
+  if (!_v2Dirty.has(key) && operations.length < CHECKLIST_V2_MAX_BATCH_WRITES) {
+    const committedAt = new Date().toISOString();
+    const progressSummary = checklistV2Progress(current, committedAt);
+    const committed = await db.runTransaction(async tx => {
+      const snapshot = await tx.get(ref);
+      const stored = snapshot.data();
+      // Publish a summary only if the diff was based on the current committed data.
+      if (stored?.writeState === 'pending' || stored?.committedAt !== expectedPrevious.committedAt
+          || (snapshot.exists && !expectedPrevious.storageVersion)) return false;
+      for (const row of operations) {
+        tx.set(ref.collection('items').doc(checklistV2ItemDocId(row.tab, row.key)),
+          { tab: row.tab, key: row.key, value: row.value, active: row.active });
+      }
+      tx.set(ref, { ...metadata, writeState: 'complete', committedAt, progressSummary }, { merge: true });
+      return true;
+    });
+    if (committed) {
+      _v2LoadWarnings.delete(key);
+      return { ...next, storageVersion: 2, committedAt };
+    }
+  }
+  // Multi-batch writes and recovery keep the existing pending marker.
+  await ref.set({ ...metadata, writeState: 'pending', pendingAt: stamp, progressSummary: null }, { merge: true });
   for (let i = 0; i < operations.length; i += CHECKLIST_V2_MAX_BATCH_WRITES) {
     const batch = db.batch();
     operations.slice(i, i + CHECKLIST_V2_MAX_BATCH_WRITES).forEach(row => {
@@ -3834,10 +3874,10 @@ async function saveChecklistV2(uid, campaignId, campaignData, expectedPrevious =
     });
     await batch.commit();
   }
-  await ref.set({ ...metadata, writeState: 'complete',
-    committedAt: new Date().toISOString() }, { merge: true });
-  _v2LoadWarnings.delete(checklistV2Key(uid, campaignId));
-  return next;
+  const committedAt = new Date().toISOString();
+  await ref.set({ ...metadata, writeState: 'complete', committedAt, progressSummary: null }, { merge: true });
+  _v2LoadWarnings.delete(key);
+  return { ...next, storageVersion: 2, committedAt };
 }
 
 // Explicit, COPY-ONLY legacy migration for a future, intentionally opted-in
@@ -9290,7 +9330,7 @@ async function renderReportTab() {
       return;
     }
 
-    const allChecklists = await loadChecklistCompatibilityMap(campList, Object.keys(members));
+    const allChecklists = await loadChecklistCompatibilityMap(campList, Object.keys(members), { dashboardSummary: true });
     window._reportData = { campList, allChecklists };
 
     // Campaigns can use a non-default checklist template — resolve each
