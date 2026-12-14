@@ -912,7 +912,7 @@
           <div class="detail-sub" id="review-campaign-name"></div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;">
-          <button class="btn-ghost-light" onclick="archiveTrial(this)">Archive unassigned column</button><button id="review-delete-btn" class="btn-ghost-light" style="color:#DC2626;border-color:#FCA5A5;" onclick="openDeleteClFromReview()">🗑 Delete Checklist</button>
+          <button id="review-delete-btn" class="btn-ghost-light" style="color:#DC2626;border-color:#FCA5A5;" onclick="openDeleteClFromReview()">🗑 Delete Checklist</button>
           <button class="btn-ghost-light" onclick="closeReviewModal()">✕ Close</button>
         </div>
       </div>
@@ -1761,41 +1761,5 @@ button.onclick=async()=>{
  }catch(e){panel.textContent=e.message;}finally{button.disabled=false;}
 };
 })();
-</script><script>async function archiveTrial(btn){
- const uid=_reviewUid,id=_reviewCampId,c=campaigns[id];
- if(currentUser?.role!=='admin'||!c||Number(c.storageVersion)!==2)return;
- const ref=checklistV2CampaignRef(uid,id);
- btn.disabled=true;
- try{
- const before=(await ref.get({source:'server'})).data();
- const entries=before?.entries||[];
- if(!before?.allocationRepairedAt||before.trialArchive||before.writeState!=='complete'||entries.length<2||entries[0].label!=='Unassigned answers — confirm store'||entries[0].brand||entries.slice(1).some(e=>!e.brand||!e.platform||!e.region))throw Error('No eligible trial column');
- const docs=(await ref.collection('items').get({source:'server'})).docs;
- const rows=docs.map(d=>d.data()).filter(r=>r.active!==false);
- const kept=[],trial=[];
- for(const r of rows){
- if(!['d1','d5'].includes(r.tab)||!r.key)throw Error('Unexpected item');
- const m=r.key.match(/^(.*)_e(\d+)$/);
- if(!m){trial.push(r);continue;}
- const n=Number(m[2]);
- if(!n||n>=entries.length)throw Error('Unexpected column');
- kept.push({...r,key:m[1]+(n===1?'':'_e'+(n-1))});
- }
- if(uid!==_reviewUid||id!==_reviewCampId)return;
- if(!confirm('Archive only the unassigned column for '+members[uid].name+'? Keep '+entries.slice(1).map(e=>e.label).join(', ')))return;
- const stamp=new Date().toISOString();
- await db.runTransaction(async tx=>{
- const live=(await tx.get(ref)).data();
- if(live.committedAt!==before.committedAt||live.writeState!=='complete'||live.trialArchive||live.allocationRepairedAt!==before.allocationRepairedAt||JSON.stringify(live.entries.map(e=>e.label))!==JSON.stringify(entries.map(e=>e.label)))throw Error('Checklist changed. Reopen review.');
- const items=ref.collection('items');
- const writes=new Map();
- for(const r of rows)writes.set(checklistV2ItemDocId(r.tab,r.key),{...r,active:false});
- for(const r of kept)writes.set(checklistV2ItemDocId(r.tab,r.key),{...r,active:true});
- for(const [key,r] of writes)tx.set(items.doc(key),r);
- tx.update(ref,{entries:live.entries.slice(1),trialArchive:{entry:live.entries[0],items:trial,at:stamp},committedAt:stamp,allocationRepairedAt:stamp,progressSummary:checklistV2Progress(kept,stamp)});
- });
- btn.textContent='Archived • '+kept.length+' store items retained';
- await renderAdminView(true);
- }catch(e){btn.textContent=e.message;}finally{btn.disabled=false;}
-}</script></body>
+</script></body>
 </html>
