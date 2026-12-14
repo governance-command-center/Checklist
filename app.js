@@ -2561,16 +2561,8 @@ async function deleteCampaign(campId, campName) {
 
 // ─────────────────────────────────────────────────────────────
 //  CAMPAIGN ARCHIVE
-//  Archiving never deletes Firestore data — it just sets
-//  campaigns/{id}.archived = true so active queries/renders (dashboard,
-//  filters, member & team-lead views) skip it, keeping those light over
-//  time. A CSV completion summary is downloaded first as an offline
-//  reference, since the raw data is no longer surfaced in the active UI.
+//  Save the compliance report before allowing bounded checklist cleanup.
 // ─────────────────────────────────────────────────────────────
-
-// Builds and downloads a one-campaign CSV summary (same columns as the
-// full Reports export, scoped to a single campaign). Returns true on
-// success so callers can decide whether to proceed with archiving.
 const finalArchiveBusy = new Set();
 
 async function archiveCampaign(campId) {
@@ -2590,7 +2582,7 @@ async function archiveCampaign(campId) {
 
 async function buildFinalCompliance(camp) {
   const campId = camp.id;
-  const checklists = await loadChecklistCompatibilityMap([camp], camp.assignedUids || []);
+  const checklists = await loadChecklistCompatibilityMap([camp], camp.assignedUids || [], { dashboardSummary: true });
   const info = (await resolveCampaignTotalItems([camp]))[campId];
   const rows = [...new Set(camp.assignedUids || [])].map(uid => {
     const cl = checklists[uid]?.[campId] || {};
@@ -2634,11 +2626,12 @@ function showFinalCompliance(camp, summary) {
       return `<tr data-pending="${total.complete < total.required}"><td>${escHtml(row.member)}</td><td>${total.required}</td><td>${total.complete}</td><td>${incomplete}</td><td>${notStarted}</td><td>${total.rate}</td>
         <td><details><summary>View stores</summary><ul>${row.stores.map(store => `<li>${escHtml([store.store, store.region, store.platform, store.lead].filter(Boolean).join(' · '))} · ${status(store)} (${store.complete}/${store.required})</li>`).join('')}</ul></details></td></tr>`;
     }).join('')}</tbody></table>
-    ${camp.finalCompliance ? '' : '<p>Finalizing saves this report and permanently removes detailed checklist records.</p>'}
+    ${!camp.finalCompliance ? '<p>Archiving saves this report and removes the campaign from active views. Detailed records can be cleaned up separately.</p>' :
+      camp.archiveCleanupPending ? '<p>Cleanup pending. Each batch removes up to 200 checklist items. You can close this report and resume later.</p>' : ''}
     <div class="modal-actions">
       <button class="btn-outline" data-close>Close</button>
       <button class="btn-outline" data-export>Export Excel</button>
-      ${camp.finalCompliance && !camp.archiveCleanupPending ? '' : `<button class="btn-primary" data-finalize>${camp.finalCompliance ? 'Retry cleanup' : 'Archive as Final'}</button>`}
+      ${camp.finalCompliance && !camp.archiveCleanupPending ? '' : `<button class="btn-primary" data-finalize>${camp.finalCompliance ? 'Clean up next batch' : 'Archive as Final'}</button>`}
     </div>`;
   dialog.querySelector('[data-follow-up]').onchange = event => {
     dialog.querySelectorAll('[data-pending="false"]').forEach(row => { row.hidden = event.target.checked; });
@@ -2655,11 +2648,20 @@ function showFinalCompliance(camp, summary) {
   };
   const finalize = dialog.querySelector('[data-finalize]');
   if (finalize) finalize.onclick = async () => {
-    if (!confirm('Permanently remove detailed checklist records after saving the final compliance report?')) return;
+    const confirmation = camp.finalCompliance
+      ? 'Permanently delete the next batch of detailed checklist records for this campaign? The final report will remain available.'
+      : 'Save this compliance report and move the campaign to Archived Campaigns?';
+    if (!confirm(confirmation)) return;
     finalize.disabled = true;
-    const closed = await finalizeCampaignArchive(camp, summary);
-    if (closed) dialog.close();
-    else finalize.disabled = false;
+    if (camp.finalCompliance) {
+      const updated = await cleanArchivedChecklistBatch(camp.id);
+      if (updated && dialog.open) showFinalCompliance(updated, updated.finalCompliance);
+      else finalize.disabled = false;
+    } else {
+      const closed = await finalizeCampaignArchive(camp, summary);
+      if (closed) dialog.close();
+      else finalize.disabled = false;
+    }
   };
   dialog.addEventListener('close', () => dialog.remove(), { once: true });
   document.body.appendChild(dialog);
@@ -2706,13 +2708,11 @@ async function finalizeCampaignArchive(camp, summary) {
     delete campaigns[camp.id];
     archivedCampaigns[camp.id] = finalCampaign;
     _dashCache = null;
-    if (finalCampaign.archiveCleanupPending) {
-      await removeCampaignRecords(camp.id, { keepCampaign: true, assignedUids: finalCampaign.assignedUids });
-      await ref.update({ archiveCleanupPending: false });
-      finalCampaign.archiveCleanupPending = false;
-    }
-    showToast('Final compliance archived.', 'success');
-    renderDataTab();
+    showToast('Final compliance archived. Detailed cleanup is available separately.', 'success');
+    renderDataTab({ skipChecklistReads: true });
+    document.querySelectorAll('#data-checklists-list tr[data-campaign-id]').forEach(row => {
+      if (row.dataset.campaignId === camp.id) row.remove();
+    });
     return true;
   } catch (error) {
     console.error('Final archive failed:', error);
@@ -2729,11 +2729,91 @@ async function finalizeCampaignArchive(camp, summary) {
   }
 }
 
+async function cleanArchivedChecklistBatch(campId) {
+  if (currentUser?.role !== 'admin' || finalArchiveBusy.has(campId)) return null;
+  finalArchiveBusy.add(campId);
+  const ref = db.collection('campaigns').doc(campId);
+  const legacy = db.collection('checklists');
+  try {
+    const snapshot = await ref.get({ source: 'server' });
+    const current = snapshot.data();
+    if (!current?.archived || !Array.isArray(current.finalCompliance?.rows)) {
+      throw new Error('Save the final compliance report before cleaning up detailed records.');
+    }
+    if (!current.archiveCleanupPending) return { ...current, id: campId };
+
+    const saved = current.archiveCleanupProgress;
+    const uids = saved?.uids || [...new Set([
+      ...(current.assignedUids || []), ...(await legacy.get({ source: 'server' })).docs.map(doc => doc.id)
+    ])];
+    const start = saved?.index || 0;
+    const revision = saved?.revision || 0;
+    let index = start;
+    const items = [];
+    const finished = [];
+
+    while (index < uids.length && index - start < 20 && items.length < 200) {
+      const uid = uids[index];
+      const checklist = checklistV2CampaignRef(uid, campId);
+      const remaining = 200 - items.length;
+      const page = await checklist.collection('items').limit(remaining + 1).get({ source: 'server' });
+      items.push(...page.docs.slice(0, remaining));
+      if (page.size > remaining) break;
+      finished.push({ checklist, legacyRef: legacy.doc(uid) });
+      index++;
+    }
+
+    const updated = await db.runTransaction(async tx => {
+      const latest = (await tx.get(ref)).data();
+      if (!latest?.archived || !Array.isArray(latest.finalCompliance?.rows)) {
+        throw new Error('The archived compliance report is no longer available.');
+      }
+      if (!latest.archiveCleanupPending || (latest.archiveCleanupProgress?.revision || 0) !== revision) {
+        return { ...latest, id: campId };
+      }
+      const oldChecklists = await Promise.all(finished.map(entry => tx.get(entry.legacyRef)));
+      items.forEach(item => tx.delete(item.ref));
+      finished.forEach(({ checklist, legacyRef }, i) => {
+        tx.delete(checklist);
+        if (oldChecklists[i].data()?.[campId] !== undefined) {
+          tx.update(legacyRef, new firebase.firestore.FieldPath(campId), firebase.firestore.FieldValue.delete());
+        }
+      });
+      const pending = index < uids.length;
+      const update = {
+        archiveCleanupPending: pending,
+        archiveCleanupProgress: pending ? { uids, index, revision: revision + 1 } : null
+      };
+      tx.update(ref, update);
+      return { ...latest, ...update, id: campId };
+    });
+    archivedCampaigns[campId] = updated;
+    renderArchivedCampaignsList();
+    showToast(updated.archiveCleanupPending
+      ? 'Cleanup progress saved. Run the next batch when ready.'
+      : 'Detailed checklist cleanup complete.', 'success');
+    return updated;
+  } catch (error) {
+    console.error('Archived checklist cleanup failed:', error);
+    showToast(error.code === 'resource-exhausted'
+      ? 'Firestore quota is exhausted. Previous cleanup batches are saved.'
+      : error.code ? 'This cleanup batch could not be confirmed. Reopen the report to continue.'
+      : error.message, 'warn');
+    return null;
+  } finally {
+    finalArchiveBusy.delete(campId);
+  }
+}
+
 async function permanentlyDeleteArchivedCampaign(campId, campName) {
   if (!confirm(`Permanently delete archived campaign "${campName}" and all its checklist records?\n\nThis cannot be undone. Keep the exported summary if needed.`)) return;
   if (prompt('Type DELETE to confirm:') !== 'DELETE') return;
   try {
-    await removeCampaignRecords(campId);
+    if (archivedCampaigns[campId]?.finalCompliance && archivedCampaigns[campId]?.archiveCleanupPending === false) {
+      await db.collection('campaigns').doc(campId).delete();
+    } else {
+      await removeCampaignRecords(campId, { assignedUids: archivedCampaigns[campId]?.assignedUids });
+    }
     delete archivedCampaigns[campId];
     await loadAdminData();
     showToast('Archived campaign permanently deleted.', 'success');
@@ -6609,7 +6689,7 @@ async function renderMembersTab() {
   }
 }
 
-async function renderDataTab() {
+async function renderDataTab({ skipChecklistReads = false } = {}) {
   // ── Campaigns list ──
   const campEl = document.getElementById('data-campaigns-list');
   const campList = Object.values(campaigns);
@@ -6636,6 +6716,7 @@ async function renderDataTab() {
   }
 
   renderArchivedCampaignsList();
+  if (skipChecklistReads) return;
 
   // ── Members list now lives in the dedicated Members tab (see renderMembersTab) ──
 
@@ -6675,7 +6756,7 @@ async function renderDataTab() {
           const lastStr = r.cl.lastActive
             ? new Date(r.cl.lastActive).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: '2-digit' })
             : '—';
-          return `<tr>
+          return `<tr data-campaign-id="${escHtml(r.camp.id)}">
             <td><strong>${escHtml(r.member.name || r.member.username)}</strong><br>
               <span style="font-size:11px;color:var(--text-muted)">@${escHtml(r.member.username)}</span></td>
             <td>${escHtml(r.camp.name)}${r.entryLabel ? ` <span style="font-size:11px;color:var(--text-muted);">· ${escHtml(r.entryLabel)}</span>` : ''}</td>
