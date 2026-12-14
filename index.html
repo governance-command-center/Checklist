@@ -121,7 +121,7 @@
         <div class="page-header">
           <div>
             <h1 class="page-title">Dashboard</h1>
-            <p class="page-sub" id="dashboard-campaign-label">All campaigns</p>
+            <p class="page-sub" id="dashboard-campaign-label">All campaigns</p><button class="btn-outline" id="repair-stores">Preview missing brands</button><div id="repair-preview" style="white-space:pre-line;max-height:300px;overflow:auto;font-size:12px;line-height:1.6"></div>
           </div>
           <div class="page-header-actions">
             <button class="btn-outline-dark" onclick="renderAdminView(true)">
@@ -1679,5 +1679,85 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
   <script src="app.js?v=20261214-dashboard-campaign-scope"></script>
   <script src="allocation.js?v=20261124-store-lead-save"></script>
-</body>
+<script>
+// Repair empty V2 assignments using the selected campaign's calendar scope.
+(()=>{
+const byId=id=>document.getElementById(id);
+const button=byId('repair-stores'), panel=byId('repair-preview');
+const filter=byId('admin-campaign-filter');
+const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+const blank=e=>!['label','brand','platform','region'].some(k=>String(e?.[k]||'').trim());
+const norm=v=>String(v||'').trim().toLowerCase();
+function plan(rows,scope,uid){
+ const out=new Map();
+ for(const r of rows){
+  if(r.uid!==uid||!r.brand||!r.platform||!r.region)continue;
+  const k=norm(_deadlineKey(r.region,r.platform));
+  if(!scope.has(k))continue;
+  const key=k+'|'+norm(r.brand);
+  if(!out.has(key))out.set(key,{brand:r.brand,region:r.region,platform:r.platform,label:[r.brand,r.platform,r.region].join('_')});
+ }
+ return [...out.values()];
+}
+filter.addEventListener('change',()=>panel.replaceChildren());
+button.onclick=async()=>{
+ if(currentUser?.role!=='admin')return;
+ const id=filter.value,c=campaigns[id];
+ panel.textContent='Checking allocations…';
+ button.disabled=true;
+ try{
+ if(!id||Number(c?.storageVersion)!==2)throw Error('Select one V2 campaign first.');
+ await _allocReload();
+ let keys=Object.keys(c.platformMilestones||{});
+ if(!keys.length&&c.name==='D12 Post-Campaign Checklist 2026'){
+ await loadCalendarEntries();
+ keys=Object.keys(buildPlatformMilestoneMap({year:2026,month:11,campaignType:'double_digit'}));
+ }
+ if(!keys.length)throw Error('No platform schedule found.');
+ const scope=new Set(keys.map(norm)), changes=[], lines=[];
+ const users=[...new Set(c.assignedUids)];
+ for(let i=0;i<users.length;i+=8)await Promise.all(users.slice(i,i+8).map(async uid=>{
+ const ref=checklistV2CampaignRef(uid,id);
+ const doc=await ref.get({source:'server'}), data=doc.data()||{}, old=data.entries||[];
+ const name=members[uid]?.name||members[uid]?.username||'Unknown member';
+ if(old.some(e=>!blank(e))){lines.push(name+' — kept '+old.map(buildEntryLabel).join(', '));return;}
+ const stores=plan(campaignRoster,scope,uid);
+ if(!members[uid]||!stores.length||old.length>1||data.writeState==='pending'){lines.push(name+' — review manually, '+stores.length+' matches');return;}
+ if(!doc.exists&&(await db.collection('checklists').doc(uid).get({source:'server'})).data()?.[id]){lines.push(name+' — legacy answers, skipped');return;}
+ const items=await ref.collection('items').get({source:'server'});
+ const active=items.docs.filter(d=>d.data().active!==false);
+ if(active.some(d=>/_e\d+$/.test(d.data().key))){lines.push(name+' — multiple answer columns, skipped');return;}
+ const separate=active.length>0&&stores.length>1;
+ const entries=separate?[{...old[0],label:'Unassigned answers — confirm store'},...stores]:stores;
+ changes.push({uid,ref,data,entries,stores});
+ lines.push(name+' → '+stores.map(e=>e.label).join(', ')+(separate?' (original answers kept separately)':''));
+ }));
+ if(filter.value!==id)return;
+ panel.textContent=c.name+' • '+changes.length+' to repair • '+keys.join(', ')+'\n'+lines.sort().join('\n')+'\n';
+ if(!changes.length)return;
+ const apply=document.createElement('button');apply.className='btn-primary';apply.textContent='Repair '+changes.length+' missing assignments';
+ panel.prepend(apply,document.createElement('br'));
+ apply.onclick=async()=>{
+ if(currentUser?.role!=='admin'||filter.value!==id)return;
+ apply.disabled=button.disabled=true;
+ try{
+ await db.runTransaction(async tx=>{
+ const live=(await tx.get(db.collection('campaigns').doc(id))).data();
+ const rows=(await tx.get(db.collection('settings').doc('roster'))).data().rows.map(_allocClean);
+ if(live.archived||!same(live.platformMilestones||{},c.platformMilestones||{})||Number(live.storageVersion)!==2)throw Error('Campaign changed. Preview again.');
+ for(const x of changes){
+ const now=(await tx.get(x.ref)).data()||{};
+ if(!live.assignedUids.includes(x.uid)||!same(now,x.data)||!same(plan(rows,scope,x.uid),x.stores))throw Error('New edits detected. Preview again.');
+ }
+ for(const x of changes)tx.set(x.ref,{entries:x.entries,storageVersion:2,writeState:'complete',allocationRepairedAt:new Date().toISOString()},{merge:true});
+ });
+ panel.textContent='Repaired '+changes.length+' assignments. Refreshing dashboard…';
+ await renderAdminView(true);
+ panel.textContent='Repaired '+changes.length+' assignments. Members with open checklists should refresh.';
+ }catch(e){panel.textContent=e.message;}finally{button.disabled=false;}
+ };
+ }catch(e){panel.textContent=e.message;}finally{button.disabled=false;}
+};
+})();
+</script></body>
 </html>
