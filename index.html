@@ -1709,9 +1709,10 @@ button.onclick=async()=>{
  if(!id||Number(c?.storageVersion)!==2)throw Error('Select one V2 campaign first.');
  await _allocReload();
  let keys=Object.keys(c.platformMilestones||{});
- if(!keys.length&&c.name==='D12 Post-Campaign Checklist 2026'){
+ if(c.name==='D12 Post-Campaign Checklist 2026'){
  await loadCalendarEntries();
  keys=Object.keys(buildPlatformMilestoneMap({year:2026,month:11,campaignType:'double_digit'}));
+ if(keys.length!==10)throw Error('Review December Double Digit calendar before applying.');
  }
  if(!keys.length)throw Error('No platform schedule found.');
  const scope=new Set(keys.map(norm)), changes=[], lines=[];
