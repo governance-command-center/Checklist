@@ -353,10 +353,15 @@ async function loadMemberData(uid) {
 // ─────────────────────────────────────────────────────────────
 function populateAdminCampaignFilter() {
   const sel = document.getElementById('admin-campaign-filter');
+  const priorSelection = _dashboardFilterOwner === currentUser ? sel.value : null;
+  const campaignList = Object.values(campaigns);
   sel.innerHTML = '<option value="">All campaigns</option>';
-  Object.values(campaigns).forEach(c => {
-    sel.innerHTML += `<option value="${c.id}">${c.name}</option>`;
+  campaignList.forEach(c => {
+    sel.add(new Option(c.name, c.id));
   });
+  sel.value = priorSelection === '' || campaigns[priorSelection]
+    ? priorSelection : campaignList[0]?.id || '';
+  _dashboardFilterOwner = currentUser;
   const label = document.getElementById('dashboard-campaign-label');
   if (label) {
     if (!sel.value) { label.textContent = 'All campaigns'; }
@@ -369,21 +374,25 @@ function populateAdminCampaignFilter() {
 }
 
 // Dashboard responses are loaded on demand for the visible campaign.
+let _dashboardFilterOwner = null;
 let _dashCache = null;
 let _dashLoad = null;
 const _dashboardChecklistSummaries = new Map();
 
-async function loadAdminDashboardCache(force) {
+async function loadAdminDashboardCache(force, campaignId) {
   const owner = currentUser;
   const campaignMap = campaigns;
   const memberMap = members;
   if (!force && _dashLoad?.owner === owner && _dashLoad.campaignMap === campaignMap
-    && _dashLoad.memberMap === memberMap) return _dashLoad.promise;
+    && _dashLoad.memberMap === memberMap && _dashLoad.campaignId === campaignId) return _dashLoad.promise;
   if (!force && _dashCache?.owner === owner && _dashCache.campaignMap === campaignMap
-    && _dashCache.memberMap === memberMap && _dashCache.checklists) return _dashCache;
+    && _dashCache.memberMap === memberMap && _dashCache.campaignId === campaignId) {
+    _dashLoad = null;
+    return _dashCache;
+  }
 
-  const active = Object.values(campaignMap);
-  const load = { owner, campaignMap, memberMap };
+  const active = campaignId ? [campaignMap[campaignId]].filter(Boolean) : Object.values(campaignMap);
+  const load = { owner, campaignMap, memberMap, campaignId };
   load.promise = Promise.all([
     loadChecklistCompatibilityMap(active, Object.keys(memberMap), { dashboardSummary: true }),
     db.collection('taskChecks').get(),
@@ -393,7 +402,7 @@ async function loadAdminDashboardCache(force) {
       const check = { id: doc.id, ...doc.data() };
       if (!check.campaignId || Object.hasOwn(campaignMap, check.campaignId)) taskChecks.push(check);
     });
-    const cache = { owner, campaignMap, memberMap, checklists, taskChecks, responses: new Map() };
+    const cache = { owner, campaignMap, memberMap, campaignId, active, checklists, taskChecks, responses: new Map() };
     if (_dashLoad === load && currentUser === owner) _dashCache = cache;
     return cache;
   }).finally(() => {
@@ -430,9 +439,10 @@ async function loadDashboardTaskResponses(cache, campaignId) {
 }
 
 async function renderAdminView(force) {
-  const cache = await loadAdminDashboardCache(force);
-  if (cache !== _dashCache) return;
-  const filterCampaign = document.getElementById('admin-campaign-filter').value;
+  const selector = document.getElementById('admin-campaign-filter');
+  const filterCampaign = selector.value;
+  const cache = await loadAdminDashboardCache(force, filterCampaign);
+  if (cache !== _dashCache || filterCampaign !== selector.value) return;
   const label = document.getElementById('dashboard-campaign-label');
   if (label) {
     if (!filterCampaign) { label.textContent = 'All campaigns'; }
@@ -447,15 +457,13 @@ async function renderAdminView(force) {
 
   let rows = [];
   let allRows = [];
-  // Every campaign, regardless of the current filter — used by the
-  // "Active Checklists" panel so all campaigns stay clickable even
-  // while one is selected.
-  const allCampaignList = Object.values(campaigns);
+  const allCampaignList = cache.active;
 
   // Campaigns can use a non-default checklist template (different item
   // count) — resolve each campaign's real total so completion isn't computed
   // against the wrong denominator (see resolveCampaignTotalItems).
   const totalItemsMap = await resolveCampaignTotalItems(allCampaignList);
+  if (cache !== _dashCache || filterCampaign !== selector.value) return;
 
   allCampaignList.forEach(camp => {
     (camp.assignedUids || []).forEach(uid => {
@@ -944,9 +952,8 @@ function toggleAcGroup(key) {
 //     floats to the top, so the panel tells you what to chase today
 //   • regions whose deadline is still far out are de-emphasised as
 //     "not due yet" rather than shown as if they were late
-// Always built from EVERY campaign (window._allAdminRows), regardless of
-// the current dashboard filter, so every campaign stays clickable even
-// while one of them is selected — see selectDashboardCampaign().
+// Campaign metadata keeps every campaign clickable. Progress only appears
+// for campaigns in the current dashboard scope.
 function renderActiveCampaignsPanel() {
   const el    = document.getElementById('dash-deadlines-list');
   const badge = document.getElementById('dash-camps-badge');
@@ -972,8 +979,13 @@ function renderActiveCampaignsPanel() {
     else                            campMap[id].notStarted++;
   });
 
-  const campList = Object.values(campMap);
   const activeCampId = document.getElementById('admin-campaign-filter')?.value || '';
+  const campList = Object.values(campaigns).map(camp => ({
+    ...camp,
+    total: 0, complete: 0, inProgress: 0, notStarted: 0, rows: [],
+    ...campMap[camp.id],
+    progressLoaded: !activeCampId || activeCampId === camp.id,
+  }));
 
   if (campList.length === 0) {
     if (badge) badge.textContent = '0 campaigns';
@@ -1038,7 +1050,8 @@ function renderActiveCampaignsPanel() {
     g.urgency = g.camps.length ? _urgency(g.camps[0]) : Number.MAX_SAFE_INTEGER;
     // Rollup is complete only when the LAST region finishes.
     g.rate     = dashboardDdayCompletion(g.camps.flatMap(c => c.rows));
-    g.allDone  = g.total > 0 && g.complete === g.total;
+    g.progressLoaded = g.camps.every(c => c.progressLoaded);
+    g.allDone  = g.progressLoaded && g.total > 0 && g.complete === g.total;
     // The campaign's overall D-Day window: earliest start → last to finish.
     const ddays = g.camps.map(c => c.dday).filter(Boolean).map(d => new Date(d)).filter(d => !isNaN(d));
     g.firstDday = ddays.length ? new Date(Math.min(...ddays)) : null;
@@ -1086,7 +1099,7 @@ function renderActiveCampaignsPanel() {
       else if (diff <= 5) cls = 'dp-amber';
       windowTag = `<span class="deadline-pill ${cls}" style="margin-left:6px;" title="First region's D-Day → last region's D-Day">${span}</span>`;
     }
-    const waitingNote = (!g.allDone && g.lastDday && g.complete > 0)
+    const waitingNote = (g.progressLoaded && !g.allDone && g.lastDday && g.complete > 0)
       ? `<div class="ac-group-note">Rolls up to 100% when the last region finishes.</div>`
       : '';
 
@@ -1116,11 +1129,11 @@ function renderActiveCampaignsPanel() {
         onclick="selectDashboardCampaign('${c.id}')" title="D-Day item progress. Click to view this campaign only">
         <div class="ac-camp-top">
           <div class="ac-camp-name">${escHtml(c.name)}${statePill}${isActive ? ' <span style="font-size:10px;color:#2563EB;font-weight:700;">● selected</span>' : ''}</div>
-          <div class="ac-camp-rate" style="color:${rc};font-family:var(--mono);font-size:13px;font-weight:700;">${rate}%</div>
+          <div class="ac-camp-rate" style="color:${rc};font-family:var(--mono);font-size:13px;font-weight:700;">${c.progressLoaded ? rate + '%' : '—'}</div>
         </div>
-        <div class="ac-rate-bar"><div style="width:${rate}%;background:${rc};height:100%;border-radius:4px;transition:width .4s;"></div></div>
+        <div class="ac-rate-bar" ${c.progressLoaded ? '' : 'style="display:none"'}><div style="width:${rate}%;background:${rc};height:100%;border-radius:4px;transition:width .4s;"></div></div>
         <div class="ac-camp-meta-line">${ddayTag}${deadlineTag}</div>
-        <div class="ac-camp-pills">
+        <div class="ac-camp-pills" ${c.progressLoaded ? '' : 'style="display:none"'}>
           <span class="ac-pill ac-green">✓ ${c.complete}</span>
           <span class="ac-pill ac-amber">⟳ ${c.inProgress}</span>
           <span class="ac-pill ac-red">— ${c.notStarted}</span>
@@ -1139,10 +1152,10 @@ function renderActiveCampaignsPanel() {
           ${windowTag}
           <span class="ac-group-count">${regionCount} region${regionCount !== 1 ? 's' : ''}</span>
         </div>
-        <div class="ac-group-rate" style="color:${rateColor};">${g.rate}%</div>
+        <div class="ac-group-rate" style="color:${rateColor};">${g.progressLoaded ? g.rate + '%' : '—'}</div>
       </div>
-      <div class="ac-rate-bar ac-group-bar"><div style="width:${g.rate}%;background:${rateColor};height:100%;border-radius:4px;transition:width .4s;"></div></div>
-      <div class="ac-camp-pills ac-group-pills">
+      <div class="ac-rate-bar ac-group-bar" ${g.progressLoaded ? '' : 'style="display:none"'}><div style="width:${g.rate}%;background:${rateColor};height:100%;border-radius:4px;transition:width .4s;"></div></div>
+      <div class="ac-camp-pills ac-group-pills" ${g.progressLoaded ? '' : 'style="display:none"'}>
         <span class="ac-pill ac-green">✓ ${g.complete}</span>
         <span class="ac-pill ac-amber">⟳ ${g.inProgress}</span>
         <span class="ac-pill ac-red">— ${g.notStarted}</span>
@@ -11279,7 +11292,7 @@ async function renderTaskChecksInDashboard(force) {
   try {
     // Reuses the same shared cache renderAdminView() just loaded (no second
     // full refetch of taskChecks/checklists/responses on every click).
-    const cache = await loadAdminDashboardCache(force);
+    const cache = await loadAdminDashboardCache(force, filterCampId);
     const { checks, responses: respByCheck } = await loadDashboardTaskResponses(cache, filterCampId);
     if (cache !== _dashCache || filterCampId !== (document.getElementById('admin-campaign-filter')?.value || '')) return;
     if (checks.length === 0) { el.style.display = 'none'; return; }
