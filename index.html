@@ -439,9 +439,6 @@
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><path d="M7 10l2 2 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><rect x="2" y="2" width="16" height="16" rx="2" stroke="currentColor" stroke-width="1.5"/></svg>
           <span class="nav-label">To Do List</span>
         </button>
-        <button class="nav-item" id="user-reg-poll-btn" onclick="openUserRegModal()" title="Campaign registration" style="display:none;">
-          <span class="nav-label">Register for campaign</span>
-        </button>
       </nav>
 
       <!-- User progress summary (shown when campaign is selected) -->
@@ -1017,9 +1014,6 @@
         <h3>📋 Create Registration Poll</h3>
         <button class="btn-ghost-light" onclick="closeRegPollModal()">✕</button>
       </div>
-      <p style="font-size:13px;color:var(--text-muted);margin-bottom:16px;line-height:1.6;">
-        Members with a pending poll can use Register for campaign to register their brand, platform, and region or opt to skip.
-      </p>
       <div class="field">
         <label>Campaign / Poll Name</label>
         <input type="text" id="reg-poll-name" placeholder="e.g. 11.11 Mega Sale" />
@@ -1373,9 +1367,6 @@
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><rect x="2" y="3" width="16" height="14" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M2 8h16M2 12.5h16M7.5 8v9" stroke="currentColor" stroke-width="1.5"/></svg>
           <span class="nav-label">Allocation</span>
         </button>
-        <button class="nav-item" id="tl-reg-poll-btn" onclick="openUserRegModal()" title="Campaign registration" style="display:none;">
-          <span class="nav-label">Register for campaign</span>
-        </button>
       </nav>
 
       <!-- Team Lead's own checklist progress summary (shown when a campaign is selected) -->
@@ -1700,7 +1691,7 @@
   <script src="firebase-config.js"></script>
   <script src="checklist-data.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-  <script src="app.js?v=20261214-remove-messages-tab"></script>
+  <script src="app.js?v=20261214-remove-member-registration"></script>
   <script src="allocation.js?v=20261124-store-lead-save"></script>
 </body>
 </html>

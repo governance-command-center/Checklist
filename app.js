@@ -343,7 +343,6 @@ async function loadMemberData(uid) {
   await loadChecklistOverrides();
   await loadCalendarEntries();
   await loadPersonalCalendarEntries(uid);
-  await checkForPendingPoll();
 
   // Show team dashboard as the main view for members
   showUserTab('dashboard');
@@ -9203,64 +9202,6 @@ async function createCampaignFromPoll() {
 
 
 // ─── Member: check for pending registration poll ─────────────
-async function checkForPendingPoll() {
-  if (!currentUser || currentUser.role === 'admin') return;
-
-  try {
-    // Find the most recent open poll the user hasn't responded to
-    const listDoc = await POLLS_LIST_REF().get();
-    let pollsList = listDoc.exists ? (listDoc.data().polls || []) : [];
-
-    // Legacy fallback
-    if (pollsList.length === 0) {
-      const legacyDoc = await db.collection('settings').doc('activePoll').get();
-      if (legacyDoc.exists) {
-        const d = legacyDoc.data();
-        pollsList = [{ id: d.id || 'activePoll', ...d }];
-      }
-    }
-
-    const openPolls = pollsList.filter(p => p.status === 'open'); // locked/closed excluded
-    if (openPolls.length === 0) return;
-
-    // Check each open poll for an unanswered one
-    let pendingPoll = null;
-    for (const p of openPolls) {
-      const respDoc = await POLL_RESP_REF(p.id).get();
-      const allResponses = respDoc.exists ? respDoc.data() : {};
-      if (!allResponses[currentUser.uid]) { pendingPoll = p; break; }
-    }
-    if (!pendingPoll) return;
-
-    const openPoll = pendingPoll;
-    const pollId = openPoll.id;
-
-    // If poll metadata needs full data, load it
-    if (!openPoll.name) {
-      const pollDoc = await POLL_META_REF(pollId).get();
-      if (!pollDoc.exists) return;
-      Object.assign(openPoll, pollDoc.data());
-    }
-
-    // Check if user has already responded (kept for clarity, already checked above)
-    const respDoc = await POLL_RESP_REF(pollId).get();
-    const allResponses = respDoc.exists ? respDoc.data() : {};
-    if (allResponses[currentUser.uid]) return; // already responded
-
-    userPendingPollId = pollId;
-    currentPollData   = openPoll;
-
-
-    // Show the register button in header so the user can open it themselves.
-    // The form should NOT pop up automatically on load — it only opens when
-    // the user clicks the button (or via an admin-triggered broadcast/poll prompt).
-    const regBtn = document.getElementById('user-reg-poll-btn');
-    if (regBtn) regBtn.style.display = 'inline-flex';
-    const tlRegBtn = document.getElementById('tl-reg-poll-btn');
-    if (tlRegBtn) tlRegBtn.style.display = 'inline-flex';
-  } catch(e) { console.error('checkForPendingPoll:', e); }
-}
-
 // ─── Member: Registration modal ──────────────────────────────
 function openUserRegModal() {
   if (!currentPollData) return;
@@ -11605,7 +11546,6 @@ async function loadTeamLeadData() {
   // Load shared calendar, broadcast badge, and registration poll status
   await loadCalendarEntries();
   await loadPersonalCalendarEntries(currentUser.uid);
-  await checkForPendingPoll();
 
   showTlTab('dashboard');
 }
