@@ -2115,8 +2115,12 @@ async function createCampaignWithChecklists({
   regionMilestones = null, // { REGION: { teasing, dday, deadline } } — the actual per-region dates as typed
   platformMilestones = null, // { 'REGION|platform': { teasing, dday, deadline } }
 }) {
-  const ref = await db.collection('campaigns').add({
-    name,
+  const missing = uids.filter(uid => !entries[uid]?.length);
+  if (missing.length) throw new Error('Missing brand assignments for ' + missing.map(uid => members[uid]?.name || uid).join(', ') + '. Check Allocation or deselect these members.');
+  if (uids.length > 499) throw new Error('Too many members for a single campaign batch.');
+  const ref = db.collection('campaigns').doc();
+  const batch = db.batch();
+  batch.set(ref, {    name,
     assignedUids:        uids,
     createdAt:           firebase.firestore.FieldValue.serverTimestamp(),
     createdBy:           ADMIN_UID,
@@ -2134,23 +2138,14 @@ async function createCampaignWithChecklists({
   });
   const campaignId = ref.id;
 
-  // Merge entries into each member's checklist doc without clobbering progress.
-  const withEntries = Object.entries(entries).filter(([uid, en]) => uids.includes(uid) && en && en.length);
-  if (withEntries.length > 0) {
-    await Promise.all(withEntries.map(async ([uid, newEntries]) => {
-      // New campaigns use V2 metadata; status documents remain independent.
-      const docRef = checklistV2CampaignRef(uid, campaignId);
-      await db.runTransaction(async tx => {
-        const snap = await tx.get(docRef);
-        const existingEntries = snap.exists ? (snap.data().entries || []) : [];
-        const newOnes = newEntries.filter(en =>
-          !existingEntries.some(ex => ex.brand === en.brand && ex.platform === en.platform && ex.region === en.region)
-        );
-        tx.set(docRef, { entries: [...existingEntries, ...newOnes],
-          storageVersion: 2, writeState: 'complete', lastActive: new Date().toISOString() }, { merge: true });
-      });
-    }));
+  // A new campaign and its assignments must become visible together.
+  for (const uid of uids) {
+    batch.set(checklistV2CampaignRef(uid, campaignId), {
+      entries: entries[uid], storageVersion: 2, writeState: 'complete',
+      lastActive: new Date().toISOString()
+    });
   }
+  await batch.commit();
 
   if (broadcastMessage) {
     await db.collection('broadcasts').add({
@@ -3904,12 +3899,17 @@ async function saveChecklistV2(uid, campaignId, campaignData, expectedPrevious =
     ...removed.map(row => ({ ...row, active: false }))
   ];
   const key = checklistV2Key(uid, campaignId);
+  const checkRepair = stored => {
+    if (stored?.allocationRepairedAt && stored.allocationRepairedAt !== next.allocationRepairedAt)
+      throw new Error('Store assignments changed. Refresh the checklist before saving.');
+  };
   if (!_v2Dirty.has(key) && operations.length < CHECKLIST_V2_MAX_BATCH_WRITES) {
     const committedAt = new Date().toISOString();
     const progressSummary = checklistV2Progress(current, committedAt);
     const committed = await db.runTransaction(async tx => {
       const snapshot = await tx.get(ref);
       const stored = snapshot.data();
+      checkRepair(stored);
       // Publish a summary only if the diff was based on the current committed data.
       if (stored?.writeState === 'pending' || stored?.committedAt !== expectedPrevious.committedAt
           || (snapshot.exists && !expectedPrevious.storageVersion)) return false;
@@ -3926,7 +3926,10 @@ async function saveChecklistV2(uid, campaignId, campaignData, expectedPrevious =
     }
   }
   // Multi-batch writes and recovery keep the existing pending marker.
-  await ref.set({ ...metadata, writeState: 'pending', pendingAt: stamp, progressSummary: null }, { merge: true });
+  await db.runTransaction(async tx => {
+    checkRepair((await tx.get(ref)).data());
+    tx.set(ref, { ...metadata, writeState: 'pending', pendingAt: stamp, progressSummary: null }, { merge: true });
+  });
   for (let i = 0; i < operations.length; i += CHECKLIST_V2_MAX_BATCH_WRITES) {
     const batch = db.batch();
     operations.slice(i, i + CHECKLIST_V2_MAX_BATCH_WRITES).forEach(row => {
