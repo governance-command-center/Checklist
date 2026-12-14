@@ -121,7 +121,7 @@
         <div class="page-header">
           <div>
             <h1 class="page-title">Dashboard</h1>
-            <p class="page-sub" id="dashboard-campaign-label">All campaigns</p><button class="btn-outline" id="repair-stores">Check missing brands</button><div id="repair-preview" style="white-space:pre-line;max-height:300px;overflow:auto;font-size:12px;line-height:1.6"></div>
+            <p class="page-sub" id="dashboard-campaign-label">All campaigns</p><button class="btn-outline" id="repair-stores">Review missing brands</button><div id="repair-preview" style="white-space:pre-line;max-height:300px;overflow:auto;font-size:12px;line-height:1.6"></div>
           </div>
           <div class="page-header-actions">
             <button class="btn-outline-dark" onclick="renderAdminView(true)">
@@ -1685,7 +1685,8 @@
 const byId=id=>document.getElementById(id);
 const button=byId('repair-stores'), panel=byId('repair-preview');
 const filter=byId('admin-campaign-filter');
-const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+const canonical=x=>Array.isArray(x)?x.map(canonical):x&&typeof x==='object'?Object.fromEntries(Object.keys(x).sort().map(k=>[k,canonical(x[k])])):x;
+const same=(a,b)=>JSON.stringify(canonical(a))===JSON.stringify(canonical(b));
 const blank=e=>!['label','brand','platform','region'].some(k=>String(e?.[k]||'').trim());
 const norm=v=>String(v||'').trim().toLowerCase();
 function plan(rows,scope,uid){
