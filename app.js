@@ -1653,8 +1653,17 @@ function openDeleteClFromReview() {
 function openDeleteClModal(uid, campId, memberName) {
   document.getElementById('delete-cl-msg').textContent =
     `This will permanently delete ${memberName}'s checklist progress for "${campaigns[campId]?.name || campId}". This cannot be undone.`;
-  document.getElementById('delete-cl-error').style.display = 'none';
-  document.getElementById('delete-cl-confirm-btn').onclick = () => confirmDeleteChecklist(uid, campId);
+  const error = document.getElementById('delete-cl-error');
+  const button = document.getElementById('delete-cl-confirm-btn');
+  const protectedChecklist = checklistV2Enabled(campId);
+  error.style.display = 'none';
+  button.disabled = protectedChecklist;
+  button.onclick = () => confirmDeleteChecklist(uid, campId);
+  if (protectedChecklist) {
+    document.getElementById('delete-cl-msg').textContent =
+      "To remove this campaign's detailed checklists and retain a compliance summary, use Archive as Final on the campaign.";
+    showError(error, 'Individual deletion is unavailable for this checklist.');
+  }
   document.getElementById('delete-cl-overlay').style.display = 'flex';
 }
 
@@ -1665,26 +1674,30 @@ function closeDeleteClModal(e) {
 
 async function confirmDeleteChecklist(uid, campId) {
   const errEl = document.getElementById('delete-cl-error');
+  const button = document.getElementById('delete-cl-confirm-btn');
+  if (button.disabled || checklistV2Enabled(campId)) return;
   errEl.style.display = 'none';
-  if (checklistV2Enabled(campId)) {
-    showError(errEl, 'V2 records are protected. Archive the campaign instead; deletion requires a separate reviewed cleanup procedure.');
-    return;
-  }
+  button.disabled = true;
+  button.textContent = 'Deleting…';
   try {
-    // Legacy-only removal; do not touch any V2 subcollections.
-    // Load the member's full checklist doc, remove only the campaign key, then save
-    const snap = await db.collection('checklists').doc(uid).get();
-    if (snap.exists) {
-      const data = snap.data();
-      delete data[campId];
-      await db.collection('checklists').doc(uid).set(data);
-    }
-    document.getElementById('delete-cl-overlay').style.display = 'none';
-    await renderAdminView(true);
-  } catch(e) {
-    showError(errEl, 'Failed to delete checklist. Try again.');
-    console.error(e);
+    const ref = db.collection('checklists').doc(uid);
+    await ref.update(new firebase.firestore.FieldPath(campId), firebase.firestore.FieldValue.delete())
+      .catch(error => { if (error.code !== 'not-found') throw error; });
+  } catch (error) {
+    showError(errEl, error.code === 'resource-exhausted'
+      ? 'Firestore quota is exhausted. Retry when quota is available.'
+      : 'Failed to delete checklist. Try again.');
+    console.error(error);
+    return;
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Delete checklist';
   }
+
+  document.getElementById('delete-cl-overlay').style.display = 'none';
+  _dashCache = null;
+  showToast('Checklist progress deleted. Campaign assignment retained.', 'success');
+  await renderDataTab();
 }
 
 // ── Admin: Delete ALL checklists globally ──
@@ -2514,17 +2527,35 @@ async function removeCampaignRecords(campId, { keepCampaign = false, assignedUid
   if (!keepCampaign) await db.collection('campaigns').doc(campId).delete();
 }
 
+const campaignDeletesInProgress = new Set();
+
 async function deleteCampaign(campId, campName) {
+  if (campaignDeletesInProgress.has(campId)) return;
   if (!confirm(`Permanently delete campaign "${campName}" and all its checklist records?\n\nThis cannot be undone. Save any evidence first.`)) return;
   if (prompt('Type DELETE to confirm:') !== 'DELETE') return;
+  campaignDeletesInProgress.add(campId);
+  const progress = showToast('Deleting campaign and checklist records…', 'info', true);
   try {
-    await removeCampaignRecords(campId);
-    delete campaigns[campId];
+    await removeCampaignRecords(campId, { assignedUids: campaigns[campId]?.assignedUids });
+  } catch (error) {
+    showToast(error.code === 'resource-exhausted'
+      ? 'Deletion paused because Firestore quota is exhausted. Retry when quota is available.'
+      : 'Deletion incomplete. Retry to finish cleanup.', 'warn');
+    console.error(error);
+    return;
+  } finally {
+    dismissToast(progress);
+    campaignDeletesInProgress.delete(campId);
+  }
+
+  delete campaigns[campId];
+  _dashCache = null;
+  showToast('Campaign permanently deleted.', 'success');
+  try {
     await loadAdminData();
-    showToast('Campaign permanently deleted.', 'success');
-  } catch(e) {
-    showToast('Deletion incomplete; retry to finish cleanup.', 'warn');
-    console.error(e);
+  } catch (error) {
+    console.error(error);
+    showToast('Campaign deleted. Refresh to reload the dashboard.', 'info');
   }
 }
 
@@ -6622,7 +6653,8 @@ async function renderDataTab() {
       (camp.assignedUids || []).forEach(uid => {
         const member = members[uid];
         if (!member) return;
-        const cl = (allChecklists[uid] || {})[camp.id] || {};
+        const cl = allChecklists[uid]?.[camp.id];
+        if (!cl || !Object.keys(cl).length) return;
         // One row per entry — see getEntryBreakdown for why.
         getEntryBreakdown(cl, clTotalItemsMap[camp.id]?.total, clTotalItemsMap[camp.id]?.validIds, clTotalItemsMap[camp.id]?.hasD5).forEach(eb => {
           if (!dashboardCoversEntry(uid, eb.entry)) return;
